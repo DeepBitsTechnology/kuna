@@ -428,9 +428,9 @@ fn listing_for(args: &DisArgs, prog: &ConsoleProgram, region: Region) -> Result<
                 let view = image.as_deref().zip(file.as_ref());
                 let slice = if view.is_some() { crate::image::slice_offset(&args.binary, pref) } else { 0 };
                 // A slot's file bytes are the file's, not the rebased copy's.
+                // An unreadable second copy leaves the file bytes unknown, not the rebased ones.
                 let unrebased = (image.is_some() && crate::image::rebasing())
-                    .then(|| crate::image::unrebased_bytes(&args.binary, pref).ok())
-                    .flatten();
+                    .then(|| crate::image::unrebased_bytes(&args.binary, pref).unwrap_or_default());
                 (
                     fixups::overlapping(view, unrebased.as_deref().or(image.as_deref()), prog, region.start, end),
                     provenance::of(view, slice, &repairs, prog, region.start, end),

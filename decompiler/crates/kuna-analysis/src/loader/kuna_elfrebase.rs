@@ -21,8 +21,11 @@
 //! nothing records, and an `ET_REL` is already laid out at
 //! [`super::reloc_object::RELOC_BASE`]. Both are returned unchanged, with a note.
 //!
-//! shortcut: `.debug_*` DWARF addresses, `.gnu_debugdata`, Android packed
-//! relocations (`DT_ANDROID_REL*`), MIPS `.reginfo` `ri_gp_value` and MIPS
+//! DWARF is re-encoded at the new base with gimli's writer (`dwarf` below); if
+//! gimli cannot convert it, the `.debug_*` sections are emptied instead.
+//!
+//! shortcut: `.gnu_debugdata`, `.debug_types` type units, Android APS2-packed
+//! relocations (`DT_ANDROID_REL`/`RELA`), MIPS `.reginfo` `ri_gp_value` and MIPS
 //! `R_MIPS_REL32` records against global symbols in secondary GOTs are not
 //! shifted. Upgrade when one of them produces wrong addresses on a real input.
 
@@ -250,14 +253,17 @@ pub fn rebase(bytes: Vec<u8>, base: u64) -> (Vec<u8>, Option<String>) {
         .map(|&ph| read_uint(&bytes, ph + c.p_vaddr, c.w, le).saturating_add(read_uint(&bytes, ph + c.p_memsz, c.w, le)))
         .max()
         .unwrap_or(lowest);
-    // A loader moves an image by a multiple of its segments' alignment (at least
-    // a page): anything else breaks ADRP pages, RELR words and ARM Thumb bits.
+    // Move by whole pages of the image's segment alignment: anything finer breaks
+    // ADRP pages, RELR words and ARM Thumb bits. Alignment counts up to the largest
+    // page size, 64 KiB; past that (x86-64's 2 MiB, a damaged p_align) it is a
+    // mapping hint no code depends on, and angr ignores it.
     let align = phdrs
         .iter()
         .filter(|&&ph| read_uint(&bytes, ph, 4, le) == PT_LOAD)
         .map(|&ph| read_uint(&bytes, ph + c.p_align, c.w, le))
         .filter(|a| a.is_power_of_two())
-        .fold(0x1000, u64::max);
+        .fold(0x1000, u64::max)
+        .min(0x1_0000);
     if base.wrapping_sub(lowest) % align != 0 {
         return (bytes, Some(format!(
             "--image-base {base:#x} ignored: it moves the image by {:#x}, not a multiple of its {align:#x} segment alignment",
@@ -381,11 +387,141 @@ pub fn rebase(bytes: Vec<u8>, base: u64) -> (Vec<u8>, Option<String>) {
         mips_got(&mut r, tag(DT_PLTGOT), tag(DT_MIPS_LOCAL_GOTNO), gotsym, tag(DT_MIPS_SYMTABNO));
     }
 
+    let (words, delta) = (r.words, r.delta & r.mask());
+    let mut out = r.out;
+    let dwarf = match dwarf::rebase(&bytes, &mut out, c, le, (lowest, top), delta) {
+        Ok(0) => String::new(),
+        Ok(n) => format!("; DWARF rewritten ({n} sections)"),
+        Err(e) => format!("; DWARF dropped, its addresses could not be rewritten: {e}"),
+    };
     let note = format!(
-        "ELF rebased from {lowest:#x} to {base:#x} (--image-base): {} address fields shifted by {:#x}",
-        r.words, r.delta & r.mask()
+        "ELF rebased from {lowest:#x} to {base:#x} (--image-base): {words} address fields shifted by {delta:#x}{dwarf}"
     );
-    (r.out, Some(note))
+    (out, Some(note))
+}
+
+/// The `.debug_*` sections, re-encoded at the new base with gimli's writer.
+mod dwarf {
+    use super::{read_uint, write_uint, Class};
+    use gimli::write::{Address, EndianVec, FrameTable, Sections};
+    use gimli::{EndianSlice, RunTimeEndian};
+    use object::read::{Object, ObjectSection};
+
+    const SHT_NOBITS: u64 = 8;
+    const SHF_COMPRESSED: u64 = 0x800;
+
+    /// Rewrite `out`'s DWARF so every address inside `image` moves by `delta`;
+    /// one outside it (0 or -1 for a discarded function) stays. Returns how many
+    /// sections were written. On error every `.debug_*` section is emptied, so
+    /// no unshifted address survives.
+    pub(super) fn rebase(
+        src: &[u8],
+        out: &mut Vec<u8>,
+        c: &Class,
+        le: bool,
+        image: (u64, u64),
+        delta: u64,
+    ) -> Result<usize, String> {
+        let Ok(file) = object::File::parse(src) else { return Ok(0) };
+        // Debug info is never loaded; an SHF_ALLOC `.debug_gdb_scripts` is image data.
+        let unloaded = |s: &object::Section| !matches!(s.flags(), object::SectionFlags::Elf { sh_flags } if sh_flags & super::SHF_ALLOC != 0);
+        let debug: Vec<(usize, String)> = file
+            .sections()
+            .filter(unloaded)
+            .filter_map(|s| Some((s.index().0, s.name().ok()?.to_string())))
+            .filter(|(_, name)| name.starts_with(".debug_") || name == ".gdb_index")
+            .collect();
+        if debug.is_empty() {
+            return Ok(0);
+        }
+        let written = convert(&file, le, image, delta);
+        let shdr = |i: usize| {
+            let shoff = read_uint(src, c.shoff, c.w, le) as usize;
+            shoff + i * read_uint(src, c.shentsize, 2, le) as usize
+        };
+        let mut placed = 0;
+        let result = written.and_then(|sections| {
+            for (name, data) in &sections {
+                let Some(&(i, _)) = debug.iter().find(|(_, n)| n == name) else {
+                    if data.is_empty() {
+                        continue;
+                    }
+                    return Err(format!("no {name} section to hold it"));
+                };
+                place(out, shdr(i), c, le, data);
+                placed += 1;
+            }
+            // An index the writer does not regenerate points at the old .debug_info.
+            for (i, name) in &debug {
+                if !sections.iter().any(|(n, _)| n == name) {
+                    empty(out, shdr(*i), c, le);
+                }
+            }
+            Ok(placed)
+        });
+        if result.is_err() {
+            for &(i, _) in &debug {
+                empty(out, shdr(i), c, le);
+            }
+        }
+        result
+    }
+
+    /// Read the original DWARF and write it back with shifted addresses.
+    fn convert(file: &object::File, le: bool, (lo, hi): (u64, u64), delta: u64) -> Result<Vec<(String, Vec<u8>)>, String> {
+        let endian = if le { RunTimeEndian::Little } else { RunTimeEndian::Big };
+        let data: std::collections::HashMap<String, std::borrow::Cow<[u8]>> = file
+            .sections()
+            .filter_map(|s| Some((s.name().ok()?.to_string(), s.uncompressed_data().ok()?)))
+            .filter(|(name, _)| name.starts_with(".debug_"))
+            .collect();
+        let load = |id: gimli::SectionId| -> Result<EndianSlice<RunTimeEndian>, gimli::Error> {
+            Ok(EndianSlice::new(data.get(id.name()).map_or(&[][..], |d| &d[..]), endian))
+        };
+        let shift = |a: u64| Some(Address::Constant(if (lo..hi).contains(&a) { a.wrapping_add(delta) } else { a }));
+        let read = gimli::read::Dwarf::load(load).map_err(|e| e.to_string())?;
+        let mut dwarf = gimli::write::Dwarf::from(&read, &shift).map_err(|e| e.to_string())?;
+        let mut sections = Sections::new(EndianVec::new(endian));
+        dwarf.write(&mut sections).map_err(|e| e.to_string())?;
+        if let Some(frame) = data.get(".debug_frame").filter(|d| !d.is_empty()) {
+            let mut debug_frame = gimli::read::DebugFrame::new(frame, endian);
+            debug_frame.set_address_size(if file.is_64() { 8 } else { 4 });
+            FrameTable::from(&debug_frame, &shift)
+                .and_then(|t| t.write_debug_frame(&mut sections.debug_frame).map_err(Into::into))
+                .map_err(|e| format!(".debug_frame: {e}"))?;
+        }
+        let mut all = Vec::new();
+        sections
+            .for_each(|id, w| -> Result<(), ()> {
+                all.push((id.name().to_string(), w.slice().to_vec()));
+                Ok(())
+            })
+            .ok();
+        Ok(all)
+    }
+
+    /// Put `data` in section header `sh`: in place when it fits, else appended.
+    fn place(out: &mut Vec<u8>, sh: usize, c: &Class, le: bool, data: &[u8]) {
+        let (off, size) = (read_uint(out, sh + c.sh_offset, c.w, le) as usize, read_uint(out, sh + c.sh_size, c.w, le) as usize);
+        let at = if data.len() <= size && off.saturating_add(size) <= out.len() {
+            off
+        } else {
+            out.resize(out.len().next_multiple_of(8), 0);
+            out.extend_from_slice(data);
+            out.len() - data.len()
+        };
+        out[at..at + data.len()].copy_from_slice(data);
+        write_uint(out, sh + c.sh_offset, c.w, le, at as u64);
+        write_uint(out, sh + c.sh_size, c.w, le, data.len() as u64);
+        let flags = read_uint(out, sh + c.sh_flags, c.w, le);
+        write_uint(out, sh + c.sh_flags, c.w, le, flags & !SHF_COMPRESSED);
+    }
+
+    /// Empty section header `sh`: it reads back as no data.
+    fn empty(out: &mut [u8], sh: usize, c: &Class, le: bool) {
+        write_uint(out, sh + 4, 4, le, SHT_NOBITS);
+        write_uint(out, sh + c.sh_size, c.w, le, 0);
+    }
 }
 
 /// Print a [`rebase`] note once per file, however the caller spelled its path:

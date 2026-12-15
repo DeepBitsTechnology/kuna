@@ -210,3 +210,68 @@ fn a_move_keeps_the_segments_alignment() {
     assert!(note.unwrap().contains("0x10000 segment alignment"));
     assert!(rebase(bytes, 0x41_0000).1.unwrap().contains("rebased"));
 }
+
+#[test]
+fn alignment_past_a_page_size_does_not_refuse_a_base() {
+    // 2 MiB-aligned x86-64: Ghidra's 0x100000 is a whole number of 64 KiB pages.
+    let two_mib = crate_fixture("regglobal_fmt_x86_64");
+    assert!(rebase(two_mib, 0x10_0000).1.unwrap().contains("rebased"));
+    // A damaged p_align does not block angr's base.
+    let mut bytes = crate_fixture("aif_gap_x86_64");
+    let phoff = super::read_uint(&bytes, 32, 8, true) as usize;
+    let first_load = (0..64).map(|i| phoff + i * 56).find(|&ph| super::read_uint(&bytes, ph, 4, true) == 1).unwrap();
+    super::write_uint(&mut bytes, first_load + 48, 8, true, 1 << 63);
+    assert!(rebase(bytes, BASE).1.unwrap().contains("rebased"));
+}
+
+/// Every subprogram's `DW_AT_low_pc`, by name.
+fn dwarf_functions(bytes: &[u8]) -> std::collections::BTreeMap<String, u64> {
+    let f = object::File::parse(bytes).unwrap();
+    let endian = gimli::RunTimeEndian::Little;
+    let data = |id: gimli::SectionId| -> Result<gimli::EndianSlice<gimli::RunTimeEndian>, gimli::Error> {
+        let d = f.section_by_name(id.name()).and_then(|s| s.data().ok()).unwrap_or(&[]);
+        Ok(gimli::EndianSlice::new(d, endian))
+    };
+    let dwarf = gimli::Dwarf::load(data).unwrap();
+    let mut out = std::collections::BTreeMap::new();
+    let mut units = dwarf.units();
+    while let Some(header) = units.next().unwrap() {
+        let unit = dwarf.unit(header).unwrap();
+        let mut entries = unit.entries();
+        while let Some(e) = entries.next_dfs().unwrap() {
+            if e.tag() != gimli::DW_TAG_subprogram {
+                continue;
+            }
+            let low = e.attr_value(gimli::DW_AT_low_pc).and_then(|v| dwarf.attr_address(&unit, v).ok().flatten());
+            let name = e.attr_value(gimli::DW_AT_name).and_then(|v| dwarf.attr_string(&unit, v).ok());
+            if let (Some(low), Some(name)) = (low, name) {
+                out.insert(name.to_string_lossy().into_owned(), low);
+            }
+        }
+    }
+    out
+}
+
+#[test]
+fn dwarf_addresses_move_with_the_image() {
+    let bytes = crate_fixture("regglobal_fmt_x86_64");
+    let before = dwarf_functions(&bytes);
+    assert!(before.contains_key("main"));
+    let (out, note) = rebase(bytes, BASE);
+    assert!(note.unwrap().contains("DWARF rewritten"));
+    let after = dwarf_functions(&out);
+    let moved: std::collections::BTreeMap<_, _> = before.iter().map(|(n, a)| (n.clone(), if *a == 0 { 0 } else { a + BASE })).collect();
+    assert_eq!(after, moved);
+}
+
+#[test]
+fn a_loaded_debug_section_is_image_data() {
+    let bytes = crate_fixture("rust_fmt_io_x86_64"); // SHF_ALLOC .debug_gdb_scripts, no DWARF
+    let (out, _) = rebase(bytes.clone(), BASE);
+    let section = |b: &[u8]| {
+        let f = object::File::parse(b).unwrap();
+        let s = f.section_by_name(".debug_gdb_scripts").unwrap();
+        (s.kind(), s.data().unwrap().to_vec())
+    };
+    assert_eq!(section(&out), section(&bytes));
+}

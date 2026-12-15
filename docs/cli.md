@@ -5757,9 +5757,18 @@ An `ET_EXEC` is left at its link address, because its code holds absolute
 addresses that no relocation records. An `ET_REL` keeps its synthetic
 `0x400000` layout, and a non-ELF input is unchanged. In each case the line says
 the flag was ignored. So is a base that would move the image by something
-other than a multiple of its largest `PT_LOAD` `p_align` (at least 4 KiB), as a
-real loader would; `0x400000` and Ghidra's `0x100000` satisfy any usual
-alignment. DWARF `.debug_*` addresses are not shifted.
+other than a multiple of its `PT_LOAD` alignment, counted from 4 KiB up to the
+largest page size, 64 KiB: a finer move breaks AArch64 `ADRP` pages, RELR
+words and ARM Thumb bits. A larger `p_align` (x86-64's 2 MiB) is a mapping hint
+no code depends on, so `0x400000` and Ghidra's `0x100000` are always accepted.
+
+DWARF is re-encoded at the new base: every address inside the image in
+`.debug_info`, `.debug_line`, the range and location lists and `.debug_frame`
+moves, and an address outside it (the 0 or -1 a linker leaves for a discarded
+function) stays. Index sections that point into the old `.debug_info`
+(`.debug_aranges`, `.debug_pubnames`, `.gdb_index`) are emptied. If the DWARF
+cannot be converted, every `.debug_*` section is emptied, so no unshifted
+address survives, and the note ends with `DWARF dropped` and the reason.
 
 ## `--image NAME` — one image of a dyld shared cache
 
