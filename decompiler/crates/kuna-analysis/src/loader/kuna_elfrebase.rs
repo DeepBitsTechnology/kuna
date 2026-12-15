@@ -135,6 +135,7 @@ struct Class {
     p_offset: usize,
     p_filesz: usize,
     p_memsz: usize,
+    p_align: usize,
     sh_flags: usize,
     sh_addr: usize,
     sh_offset: usize,
@@ -147,14 +148,14 @@ struct Class {
 
 const C32: Class = Class {
     w: 4, entry: 24, phoff: 28, shoff: 32, phentsize: 42, phnum: 44, shentsize: 46, shnum: 48,
-    p_offset: 4, p_vaddr: 8, p_paddr: 12, p_filesz: 16, p_memsz: 20,
+    p_offset: 4, p_vaddr: 8, p_paddr: 12, p_filesz: 16, p_memsz: 20, p_align: 28,
     sh_flags: 8, sh_addr: 12, sh_offset: 16, sh_size: 20,
     st_value: 4, st_info: 12, st_shndx: 14, sym_size: 16,
 };
 
 const C64: Class = Class {
     w: 8, entry: 24, phoff: 32, shoff: 40, phentsize: 54, phnum: 56, shentsize: 58, shnum: 60,
-    p_offset: 8, p_vaddr: 16, p_paddr: 24, p_filesz: 32, p_memsz: 40,
+    p_offset: 8, p_vaddr: 16, p_paddr: 24, p_filesz: 32, p_memsz: 40, p_align: 48,
     sh_flags: 8, sh_addr: 16, sh_offset: 24, sh_size: 32,
     st_value: 8, st_info: 4, st_shndx: 6, sym_size: 24,
 };
@@ -249,10 +250,19 @@ pub fn rebase(bytes: Vec<u8>, base: u64) -> (Vec<u8>, Option<String>) {
         .map(|&ph| read_uint(&bytes, ph + c.p_vaddr, c.w, le).saturating_add(read_uint(&bytes, ph + c.p_memsz, c.w, le)))
         .max()
         .unwrap_or(lowest);
-    // A loader moves an image by whole pages; an odd delta would also turn RELR
-    // addresses into bitmaps and flip ARM Thumb bits.
-    if base.wrapping_sub(lowest) % 0x1000 != 0 {
-        return (bytes, Some(format!("--image-base {base:#x} ignored: it moves the image by {:#x}, not a whole number of 4 KiB pages", base.wrapping_sub(lowest))));
+    // A loader moves an image by a multiple of its segments' alignment (at least
+    // a page): anything else breaks ADRP pages, RELR words and ARM Thumb bits.
+    let align = phdrs
+        .iter()
+        .filter(|&&ph| read_uint(&bytes, ph, 4, le) == PT_LOAD)
+        .map(|&ph| read_uint(&bytes, ph + c.p_align, c.w, le))
+        .filter(|a| a.is_power_of_two())
+        .fold(0x1000, u64::max);
+    if base.wrapping_sub(lowest) % align != 0 {
+        return (bytes, Some(format!(
+            "--image-base {base:#x} ignored: it moves the image by {:#x}, not a multiple of its {align:#x} segment alignment",
+            base.wrapping_sub(lowest)
+        )));
     }
     let limit = if c.w == 4 { 1u128 << 32 } else { 1u128 << 64 };
     if u128::from(base) + u128::from(top - lowest) > limit {

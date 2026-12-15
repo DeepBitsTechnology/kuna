@@ -199,5 +199,14 @@ fn android_relr_moves_and_an_unaligned_move_is_refused() {
     assert_eq!(word(&out), word(&bytes) + BASE, "DT_ANDROID_RELR slot");
     let (out, note) = rebase(bytes.clone(), BASE + 1);
     assert_eq!(out, bytes);
-    assert!(note.unwrap().contains("4 KiB"));
+    assert!(note.unwrap().contains("alignment"));
+}
+
+#[test]
+fn a_move_keeps_the_segments_alignment() {
+    let bytes = crate_fixture("copiedconst_a64_le.so"); // PT_LOAD p_align 0x10000
+    let (out, note) = rebase(bytes.clone(), 0x40_1000);
+    assert_eq!(out, bytes);
+    assert!(note.unwrap().contains("0x10000 segment alignment"));
+    assert!(rebase(bytes, 0x41_0000).1.unwrap().contains("rebased"));
 }

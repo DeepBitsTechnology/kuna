@@ -5757,8 +5757,9 @@ An `ET_EXEC` is left at its link address, because its code holds absolute
 addresses that no relocation records. An `ET_REL` keeps its synthetic
 `0x400000` layout, and a non-ELF input is unchanged. In each case the line says
 the flag was ignored. So is a base that would move the image by something
-other than a whole number of 4 KiB pages. DWARF `.debug_*` addresses are not
-shifted.
+other than a multiple of its largest `PT_LOAD` `p_align` (at least 4 KiB), as a
+real loader would; `0x400000` and Ghidra's `0x100000` satisfy any usual
+alignment. DWARF `.debug_*` addresses are not shifted.
 
 ## `--image NAME` — one image of a dyld shared cache
 

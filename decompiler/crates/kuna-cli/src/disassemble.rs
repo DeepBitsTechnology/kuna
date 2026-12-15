@@ -417,7 +417,7 @@ fn listing_for(args: &DisArgs, prog: &ConsoleProgram, region: Region) -> Result<
             let (fixups, provenance) = if let Some(base) = args.raw_base {
                 let base = prog.input_address_offset(base).map_err(|e| e.explain().to_string())?;
                 (
-                    fixups::overlapping(None, prog, region.start, end),
+                    fixups::overlapping(None, None, prog, region.start, end),
                     provenance::raw(base, region.start, end),
                 )
             } else {
@@ -427,8 +427,12 @@ fn listing_for(args: &DisArgs, prog: &ConsoleProgram, region: Region) -> Result<
                 let file = image.as_deref().and_then(|b| kuna_analysis::loadimage_object::parse_object(b).ok());
                 let view = image.as_deref().zip(file.as_ref());
                 let slice = if view.is_some() { crate::image::slice_offset(&args.binary, pref) } else { 0 };
+                // A slot's file bytes are the file's, not the rebased copy's.
+                let unrebased = (image.is_some() && crate::image::rebasing())
+                    .then(|| crate::image::unrebased_bytes(&args.binary, pref).ok())
+                    .flatten();
                 (
-                    fixups::overlapping(view, prog, region.start, end),
+                    fixups::overlapping(view, unrebased.as_deref().or(image.as_deref()), prog, region.start, end),
                     provenance::of(view, slice, &repairs, prog, region.start, end),
                 )
             };
