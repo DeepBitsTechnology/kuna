@@ -5809,7 +5809,13 @@ pub(crate) fn bootstrap_object(
         None
     };
     let (bytes, load_notes, selected_fileset_entry) = match mapped {
-        Some(bytes) => (bytes, Vec::new(), false),
+        Some(bytes) => {
+            // A mapped thin Mach-O never reaches the rebase; say the base was ignored.
+            if let Some(note) = options.image_base.and_then(|base| kuna_analysis::loader::kuna_elfrebase::rebase(Vec::new(), base).1) {
+                kuna_analysis::loader::kuna_elfrebase::report(path, &note);
+            }
+            (bytes, Vec::new(), false)
+        }
         None => {
             // Read the image bytes once: reused for the loader AND the analysis-pass
             // object::File view (the analyzers need a parsed object the loader drops).
@@ -5864,6 +5870,15 @@ pub(crate) fn bootstrap_object(
             // imports from the real table rather than fabricating one.
             let (bytes, datadir_note) =
                 kuna_analysis::loader::pe_datadirs::tolerate_oversized_data_directories(bytes);
+            // (kuna `--image-base`) Rebase a position-independent ELF last, on the
+            // repaired bytes, so the loader and the analysis passes share its addresses.
+            let (bytes, rebase_note) = match options.image_base {
+                Some(base) => kuna_analysis::loader::kuna_elfrebase::rebase(bytes, base),
+                None => (bytes, None),
+            };
+            if let Some(note) = &rebase_note {
+                kuna_analysis::loader::kuna_elfrebase::report(path, note);
+            }
             let load_notes: Vec<String> =
                 [shdr_note, dosmagic_note, datadir_note].into_iter().flatten().collect();
             (kuna_analysis::image_bytes::ImageBytes::from(bytes), load_notes, selected_fileset_entry)

@@ -89,6 +89,15 @@ pub fn read_image_selected(
     let (bytes, shdr) = tolerate_unusable_section_table(bytes);
     let (bytes, magic) = super::pe_dosmagic::tolerate_corrupt_dos_magic(bytes);
     let (bytes, dirs) = super::pe_datadirs::tolerate_oversized_data_directories(bytes);
+    let base = kuna_decomp::kuna_loadoptions::scoped(|o| o.image_base)
+        .unwrap_or_else(kuna_decomp::kuna_loadoptions::env::image_base);
+    let (bytes, rebased) = match base {
+        Some(base) => super::kuna_elfrebase::rebase(bytes, base),
+        None => (bytes, None),
+    };
+    if let Some(note) = &rebased {
+        super::kuna_elfrebase::report(path, note);
+    }
     let repaired = shdr.is_some() || magic.is_some() || dirs.is_some();
     Ok(SelectedImage { bytes, repaired, fileset: peeled.fileset })
 }
@@ -258,8 +267,8 @@ fn unusable_reason(bytes: &[u8], layout: &HeaderLayout, le: bool) -> Option<Stri
     None
 }
 
-fn read_uint(bytes: &[u8], off: usize, width: usize, le: bool) -> u64 {
-    let Some(slice) = bytes.get(off..off + width) else {
+pub(crate) fn read_uint(bytes: &[u8], off: usize, width: usize, le: bool) -> u64 {
+    let Some(slice) = off.checked_add(width).and_then(|end| bytes.get(off..end)) else {
         return 0;
     };
     let mut v: u64 = 0;
@@ -275,8 +284,8 @@ fn read_uint(bytes: &[u8], off: usize, width: usize, le: bool) -> u64 {
     v
 }
 
-fn write_uint(bytes: &mut [u8], off: usize, width: usize, le: bool, value: u64) {
-    let Some(slice) = bytes.get_mut(off..off + width) else {
+pub(crate) fn write_uint(bytes: &mut [u8], off: usize, width: usize, le: bool, value: u64) {
+    let Some(slice) = off.checked_add(width).and_then(|end| bytes.get_mut(off..end)) else {
         return;
     };
     for i in 0..width {

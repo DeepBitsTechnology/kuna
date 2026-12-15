@@ -32,6 +32,32 @@ pub(crate) fn take_global_image(argv: &mut Vec<String>) -> Result<(), String> {
     Ok(())
 }
 
+/// Take the global `--image-base ADDR` (any subcommand) and export it as
+/// `KUNA_IMAGE_BASE`, which every load in this process and its workers reads.
+pub(crate) fn take_global_image_base(argv: &mut Vec<String>) -> Result<(), String> {
+    let mut i = 0;
+    while i < argv.len() {
+        let value = if argv[i] == "--image-base" {
+            let value = argv.get(i + 1).cloned().ok_or("--image-base requires a value")?;
+            argv.drain(i..i + 2);
+            value
+        } else if let Some(value) = argv[i].strip_prefix("--image-base=") {
+            let value = value.to_string();
+            argv.remove(i);
+            value
+        } else {
+            i += 1;
+            continue;
+        };
+        let value = value.trim();
+        let digits = value.strip_prefix("0x").or_else(|| value.strip_prefix("0X")).unwrap_or(value);
+        let base = u64::from_str_radix(digits, 16)
+            .map_err(|_| format!("--image-base: invalid address {value:?} (hex, e.g. 0x400000)"))?;
+        std::env::set_var(kuna_decomp::kuna_loadoptions::IMAGE_BASE_ENV, format!("{base:#x}"));
+    }
+    Ok(())
+}
+
 /// Rewrite the global `--deobfuscate LIST` as the `--option deobfuscate LIST`
 /// it abbreviates, so every subcommand that takes options takes it.  LIST is
 /// `auto`, `off`, or deobfuscation techniques separated by commas.

@@ -48,8 +48,10 @@ pub(crate) fn image_bytes_and_repairs(binary: &str, pref: SlicePref) -> Result<(
     }
     let file = std::fs::read(binary).map_err(|e| format!("{binary}: {e}"))?;
     let file = kuna_analysis::loader::macho_fat::peel_fat_image(file, pref);
+    // Diff the repaired-but-not-rebased image, so `--image-base` shifts are not called repairs.
+    let unrebased = unrebased_bytes(binary, pref)?;
     let mut spans = Repairs::new();
-    for (i, &b) in bytes.iter().enumerate() {
+    for (i, &b) in unrebased.iter().enumerate() {
         if file.get(i) == Some(&b) {
             continue;
         }
@@ -60,6 +62,21 @@ pub(crate) fn image_bytes_and_repairs(binary: &str, pref: SlicePref) -> Result<(
         }
     }
     Ok((bytes, spans))
+}
+
+/// The loader's image without the `--image-base` rebase: the values the file holds.
+pub(crate) fn unrebased_bytes(binary: &str, pref: SlicePref) -> Result<Vec<u8>, String> {
+    use kuna_decomp::kuna_loadoptions::LoadOptions;
+    let _scope = LoadOptions { image_base: None, ..(*LoadOptions::in_force()).clone() }.enter();
+    kuna_analysis::loader::elf_shdr::read_image_sliced_repaired(binary, pref)
+        .map(|(bytes, _)| bytes)
+        .map_err(|e| format!("{binary}: {e}"))
+}
+
+/// Whether this process loads with `--image-base`.
+pub(crate) fn rebasing() -> bool {
+    use kuna_decomp::kuna_loadoptions::{env, scoped};
+    scoped(|o| o.image_base).unwrap_or_else(env::image_base).is_some()
 }
 
 /// `bytes`, unless the image has no object-file view (TE, MZ).

@@ -42,6 +42,8 @@ pub const LOAD_OBJC_ENV: &str = "KUNA_LOAD_OBJC";
 pub const LOAD_STRINGS_ENV: &str = "KUNA_LOAD_STRINGS";
 /// `off` copies a thin Mach-O into memory instead of mapping it.
 pub const LOAD_MMAP_ENV: &str = "KUNA_LOAD_MMAP";
+/// The `--image-base` a position-independent ELF is rebased to, in hex.
+pub const IMAGE_BASE_ENV: &str = "KUNA_IMAGE_BASE";
 
 /// Every load-time setting, one field per option. [`Default`] is the shipped
 /// default of each option, the value an unset environment variable means.
@@ -94,6 +96,9 @@ pub struct LoadOptions {
     pub load_strings: bool,
     /// Map a thin Mach-O read-only rather than copy it into memory.
     pub load_mmap: bool,
+    /// `--image-base`: load a position-independent ELF with its lowest
+    /// `PT_LOAD` here; `None` keeps the link-time addresses.
+    pub image_base: Option<u64>,
 }
 
 impl Default for LoadOptions {
@@ -122,6 +127,7 @@ impl Default for LoadOptions {
             load_objc: true,
             load_strings: true,
             load_mmap: true,
+            image_base: None,
         }
     }
 }
@@ -154,6 +160,7 @@ impl LoadOptions {
             load_objc: env::load_objc(),
             load_strings: env::load_strings(),
             load_mmap: env::load_mmap(),
+            image_base: env::image_base(),
         }
     }
 
@@ -315,6 +322,7 @@ pub const ENV_VARS: &[&str] = &[
     LOAD_OBJC_ENV,
     LOAD_STRINGS_ENV,
     LOAD_MMAP_ENV,
+    IMAGE_BASE_ENV,
 ];
 
 /// The load-option environment as it stood when captured. An `option` command
@@ -465,6 +473,14 @@ pub mod env {
 
     pub fn load_strings() -> bool {
         load_pass(LOAD_STRINGS_ENV)
+    }
+
+    /// `KUNA_IMAGE_BASE` as hex, with or without `0x`; `None` when unset or unparsable.
+    pub fn image_base() -> Option<u64> {
+        let value = std::env::var(IMAGE_BASE_ENV).ok()?;
+        let value = value.trim();
+        let digits = value.strip_prefix("0x").or_else(|| value.strip_prefix("0X")).unwrap_or(value);
+        u64::from_str_radix(digits, 16).ok()
     }
 
     pub fn load_mmap() -> bool {

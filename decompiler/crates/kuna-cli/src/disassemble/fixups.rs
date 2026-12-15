@@ -65,11 +65,12 @@ pub(super) struct Fixups {
 }
 
 /// Every fixup slot of the image that `[start, end)` overlaps, whole. `view` is
-/// the image's bytes and object view.
+/// the image's bytes and object view; `disk` holds the file's own values at the
+/// same offsets (they differ from `view`'s under `--image-base`).
 ///
 /// An image whose object view cannot be read again lists none, under
 /// `coverage` `none`, as does one whose fixups kuna does not read.
-pub(super) fn overlapping(view: Option<(&[u8], &object::File)>, prog: &ConsoleProgram, start: u64, end: u64) -> Fixups {
+pub(super) fn overlapping(view: Option<(&[u8], &object::File)>, disk: Option<&[u8]>, prog: &ConsoleProgram, start: u64, end: u64) -> Fixups {
     let none = Fixups { coverage: Coverage::None, reason: None, slots: Vec::new() };
     if end <= start {
         return none;
@@ -84,7 +85,7 @@ pub(super) fn overlapping(view: Option<(&[u8], &object::File)>, prog: &ConsolePr
             continue;
         }
         let Some(image) = prog.read_bytes(site.vma, usize::from(site.width)) else { continue };
-        let file_bytes = file_bytes(file, site.vma, width);
+        let file_bytes = file_bytes(file, disk.unwrap_or(bytes), site.vma, width);
         let unchanged = file_bytes.as_deref().unwrap_or(&vec![0; image.len()])[..] == image[..];
         let returned = if unchanged {
             Returned::File
@@ -105,9 +106,13 @@ fn encode(value: u64, width: usize, le: bool) -> Vec<u8> {
     if le { value.to_le_bytes()[..width].to_vec() } else { value.to_be_bytes()[8 - width..].to_vec() }
 }
 
-/// The file's `width` bytes at `vma`, from the segment holding them.
-fn file_bytes(file: &object::File, vma: u64, width: u64) -> Option<Vec<u8>> {
-    file.segments().find_map(|seg| seg.data_range(vma, width).ok().flatten().map(<[u8]>::to_vec))
+/// The file's `width` bytes at `vma`: located through `file`'s segments, read from `disk`.
+fn file_bytes(file: &object::File, disk: &[u8], vma: u64, width: u64) -> Option<Vec<u8>> {
+    file.segments().find_map(|seg| {
+        seg.data_range(vma, width).ok().flatten()?;
+        let at = usize::try_from(seg.file_range().0 + (vma - seg.address())).ok()?;
+        disk.get(at..at.checked_add(usize::try_from(width).ok()?)?).map(<[u8]>::to_vec)
+    })
 }
 
 impl Fixups {

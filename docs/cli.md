@@ -5722,6 +5722,62 @@ A JVM class file starts with the same `CA FE BA BE` magic. It is told apart by b
 6-7, which hold its major version (45 or more) where a fat header holds the low half of
 its architecture count, and goes to the JVM engine, which refuses `--slice`.
 
+## `--image-base ADDR` — load a PIE or shared object at another base
+
+```bash
+kuna functions ./libfoo.so --json --image-base 0x400000
+kuna decompile-project ./httpd -o proj --layout per-function --image-base 0x400000
+```
+
+kuna maps an ELF at its link-time addresses, so a PIE or shared object linked at
+`0` is listed at `0x4000`, `0x7990`, and so on. Other tools load the same file
+elsewhere: angr/cle at `0x400000`, Ghidra at `0x100000`. `--image-base ADDR` (hex,
+any subcommand, exported to workers as `KUNA_IMAGE_BASE`) moves an `ET_DYN` image
+so its lowest `PT_LOAD` sits at `ADDR`. Every address kuna prints is then in that
+tool's address space: function addresses and names (`sub_400510`), `--addr`,
+`--rva`, xrefs, the export's file names, and the pointers in the C text.
+
+The rebase is applied to the input bytes before anything parses them, the way a
+prelinker would. These fields move by `ADDR` minus the lowest `p_vaddr`:
+- the entry point, and the program and section header addresses;
+- `.symtab`/`.dynsym` values, except absolute, common, TLS and zero-valued undefined ones;
+- the pointer tags of `.dynamic`;
+- every dynamic relocation's place, and the addend or stored word of a relative one;
+- a jump slot's lazy PLT word;
+- the `DT_RELR` (and Android `DT_ANDROID_RELR`) table and the slots it covers;
+- the MIPS primary GOT, which the run-time loader relocates without records.
+
+The load prints one line on stderr:
+
+```
+[kuna] ELF rebased from 0x0 to 0x400000 (--image-base): 909 address fields shifted by 0x400000
+```
+
+An `ET_EXEC` is left at its link address, because its code holds absolute
+addresses that no relocation records. An `ET_REL` keeps its synthetic
+`0x400000` layout, and a non-ELF input is unchanged. In each case the line says
+the flag was ignored. So is a base that would move the image by something
+other than a multiple of its `PT_LOAD` alignment, counted from 4 KiB up to the
+largest page size, 64 KiB: a finer move breaks AArch64 `ADRP` pages, RELR
+words and ARM Thumb bits. A larger `p_align` (x86-64's 2 MiB) is a mapping hint
+no code depends on, so `0x400000` and Ghidra's `0x100000` are always accepted.
+
+DWARF is re-encoded at the new base: every address inside the image in
+`.debug_info`, `.debug_line`, the range and location lists and `.debug_frame`
+moves, while offsets from a unit's base stay offsets. In an image linked at 0, a
+linker's 0 tombstone for discarded code is an address in the image and moves
+with the rest, so the output stays kuna's unshifted output plus the delta; the one exception is a DWARF 2-4 unit whose base is 0, which
+keeps it, because its list entries are then absolute addresses that move. An
+address outside the image (the -1 tombstone) stays. Line tables are rebuilt with
+a minimum instruction length of 1, so every row address stays exact. Index sections that
+point into the old `.debug_info` (`.debug_aranges`, `.debug_pubnames`,
+`.gdb_index`) are emptied. If the DWARF cannot be converted, or is compressed
+(`-gz`, which kuna does not read without `--image-base` either), every
+`.debug_*` section is emptied, so no unshifted address survives, and the note
+ends with `DWARF dropped` and the reason. Split-DWARF skeleton links, DWARF 4
+type units and macro tables do not survive the conversion; kuna reads none of
+them.
+
 ## `--image NAME` — one image of a dyld shared cache
 
 A dyld shared cache (`dyld_shared_cache_arm64e` and the sub-caches beside it)

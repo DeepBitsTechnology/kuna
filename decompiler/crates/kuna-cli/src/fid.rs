@@ -222,7 +222,7 @@ fn records_for_object_path(
     // same throwaway-loader pattern `commit_pending_analysis` uses for the
     // deferred Listing build — its `image` arg is only used to satisfy the
     // contract; the decode reads through `arch.translate()`).
-    let bytes = std::fs::read(path)
+    let bytes = kuna_analysis::loader::elf_shdr::read_image(path)
         .map_err(|e| ObjectRefusal::Load(format!("cannot re-read: {e}")))?;
     let image = ObjectLoadImage::from_bytes(path, &bytes)
         .map_err(|e| ObjectRefusal::Load(format!("loadimage failed: {e}")))?;

@@ -140,7 +140,8 @@ fn parse_args(args: &[String]) -> Result<QueryArgs<'_>, String> {
 }
 
 fn query(binary: &str, db_path: &str, addresses: &[u64]) -> Result<serde_json::Value, String> {
-    let bytes = std::fs::read(binary).map_err(|e| format!("cannot read binary: {e}"))?;
+    // The loader's view: repaired and rebased (`--image-base`) like the bootstrap below.
+    let bytes = kuna_analysis::loader::elf_shdr::read_image(binary).map_err(|e| format!("cannot read binary: {e}"))?;
     let file = object::File::parse(&*bytes).map_err(|e| format!("invalid binary: {e}"))?;
     if file.kind() == object::ObjectKind::Relocatable {
         return Err("relocatable objects are not supported for lookup".into());
