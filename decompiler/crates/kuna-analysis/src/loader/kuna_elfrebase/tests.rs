@@ -135,3 +135,54 @@ fn an_image_may_end_at_the_top_of_the_address_space() {
     let (_, note) = rebase(bytes, 0u64.wrapping_sub(span) + 0x1000);
     assert!(note.unwrap().contains("ignored"), "one page past 2^64");
 }
+
+/// Corrupt header words, `.dynamic` values and the GNU hash header one at a
+/// time with extreme values: the rebase must neither panic nor run long.
+#[test]
+fn a_corrupt_header_neither_panics_nor_hangs() {
+    let inputs = [
+        crate_fixture("aif_gap_x86_64"),
+        crate_fixture("i386_pie_nl"),
+        repo_fixture("mips-import-flow/flow-mips32r2-be-local-plain.so"),
+        repo_fixture("mips-float-arguments/n64.so"),
+    ];
+    let extremes = |len: u64| [0, 1, 2, 0xff, len - 1, len, len + 1, u32::MAX as u64 - 1, u32::MAX as u64, 1 << 40, u64::MAX - 1, u64::MAX];
+    let mut failures = Vec::new();
+    std::panic::set_hook(Box::new(|_| {}));
+    for bytes in inputs {
+        let f = object::File::parse(&*bytes).unwrap();
+        let w = if f.is_64() { 8 } else { 4 };
+        let le = f.is_little_endian();
+        let mut fields: Vec<(usize, usize)> = (16..if w == 8 { 64 } else { 52 }).step_by(2).map(|o| (o, 2)).collect();
+        fields.extend((16..64).step_by(4).map(|o| (o, 4)));
+        fields.extend((16..64).step_by(8).map(|o| (o, 8)));
+        for name in [".dynamic", ".gnu.hash", ".hash"] {
+            if let Some((off, size)) = f.section_by_name(name).and_then(|s| s.file_range()) {
+                fields.extend((off..off + size.min(0x200)).step_by(w).map(|o| (o as usize, w)));
+            }
+        }
+        let phoff = super::read_uint(&bytes, if w == 8 { 32 } else { 28 }, w, le) as usize;
+        fields.extend((phoff..phoff + 0x100).step_by(4).map(|o| (o, 4)));
+        let start = std::time::Instant::now();
+        for &(off, width) in &fields {
+            for v in extremes(bytes.len() as u64) {
+                let mut m = bytes.clone();
+                super::write_uint(&mut m, off, width, le, v);
+                let t = std::time::Instant::now();
+                if std::panic::catch_unwind(|| rebase(m, BASE)).is_err() {
+                    failures.push(format!("panic: field {off:#x}/{width} = {v:#x}"));
+                } else if t.elapsed().as_millis() >= 500 {
+                    failures.push(format!("slow: field {off:#x}/{width} = {v:#x} took {:?}", t.elapsed()));
+                }
+            }
+        }
+        for cut in (0..bytes.len()).step_by(bytes.len() / 97 + 1) {
+            if std::panic::catch_unwind(|| rebase(bytes[..cut].to_vec(), BASE)).is_err() {
+                failures.push(format!("panic: truncated to {cut:#x}"));
+            }
+        }
+        eprintln!("{} mutations in {:?}", fields.len() * 12, start.elapsed());
+    }
+    let _ = std::panic::take_hook();
+    assert!(failures.is_empty(), "{} failures:\n{}", failures.len(), failures[..failures.len().min(25)].join("\n"));
+}

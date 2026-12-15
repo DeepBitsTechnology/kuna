@@ -64,7 +64,6 @@ const DT_SYMTAB: u64 = 6;
 const DT_RELA: u64 = 7;
 const DT_RELASZ: u64 = 8;
 const DT_RELAENT: u64 = 9;
-const DT_SYMENT: u64 = 11;
 const DT_REL: u64 = 17;
 const DT_RELSZ: u64 = 18;
 const DT_RELENT: u64 = 19;
@@ -194,7 +193,9 @@ impl Rebase<'_> {
     fn offset_of(&self, va: u64, len: u64) -> Option<usize> {
         self.loads.iter().find_map(|&(vaddr, off, filesz)| {
             let rel = va.checked_sub(vaddr)?;
-            (rel.checked_add(len)? <= filesz).then(|| usize::try_from(off + rel).ok()).flatten()
+            let at = usize::try_from(off.checked_add(rel)?).ok()?;
+            let in_file = at.checked_add(usize::try_from(len).ok()?)? <= self.src.len();
+            (rel.checked_add(len)? <= filesz && in_file).then_some(at)
         })
     }
 }
@@ -220,7 +221,10 @@ pub fn rebase(bytes: Vec<u8>, base: u64) -> (Vec<u8>, Option<String>) {
     let phoff = read_uint(&bytes, c.phoff, c.w, le) as usize;
     let phentsize = read_uint(&bytes, c.phentsize, 2, le) as usize;
     let phnum = read_uint(&bytes, c.phnum, 2, le) as usize;
-    let phdrs: Vec<usize> = (0..phnum).map(|i| phoff + i * phentsize).collect();
+    let phdrs: Vec<usize> = (0..phnum)
+        .filter_map(|i| phoff.checked_add(i * phentsize))
+        .filter(|&ph| ph.checked_add(c.p_memsz + c.w).is_some_and(|end| end <= bytes.len()))
+        .collect();
     let loads: Vec<(u64, u64, u64)> = phdrs
         .iter()
         .filter(|&&ph| read_uint(&bytes, ph, 4, le) == PT_LOAD)
@@ -279,7 +283,7 @@ pub fn rebase(bytes: Vec<u8>, base: u64) -> (Vec<u8>, Option<String>) {
     let shentsize = r.rd(c.shentsize, 2) as usize;
     let mut shnum = r.rd(c.shnum, 2) as usize;
     if shnum == 0 && shoff != 0 {
-        shnum = r.rd(shoff + c.sh_size, c.w) as usize; // extended numbering
+        shnum = r.rd(shoff.saturating_add(c.sh_size), c.w) as usize; // extended numbering
     }
     let mut symtabs: Vec<(usize, u64)> = Vec::new();
     if shoff != 0 && shentsize != 0 && shoff.saturating_add(shnum.saturating_mul(shentsize)) <= bytes.len() {
@@ -291,8 +295,7 @@ pub fn rebase(bytes: Vec<u8>, base: u64) -> (Vec<u8>, Option<String>) {
             }
             let (off, size) = (r.rd(sh + c.sh_offset, c.w), r.rd(sh + c.sh_size, c.w));
             if matches!(sh_type, SHT_SYMTAB | SHT_DYNSYM) {
-                let ent = r.rd(sh + c.sh_entsize, c.w).max(1);
-                symtabs.push((off as usize, size / ent));
+                symtabs.push((off as usize, size / c.sym_size));
             }
             if sh_type == SHT_DYNAMIC && dynamic.is_none() {
                 dynamic = Some((off, size));
@@ -305,9 +308,9 @@ pub fn rebase(bytes: Vec<u8>, base: u64) -> (Vec<u8>, Option<String>) {
     if let Some((off, size)) = dynamic {
         let ent = 2 * c.w;
         for i in 0..(size as usize / ent) {
-            let at = off as usize + i * ent;
+            let Some(at) = (off as usize).checked_add(i * ent).filter(|at| at + ent <= bytes.len()) else { break };
             let tag = r.rd(at, c.w);
-            if tag == DT_NULL || at + ent > bytes.len() {
+            if tag == DT_NULL {
                 break;
             }
             tags.push((tag, r.rd(at + c.w, c.w)));
@@ -326,10 +329,11 @@ pub fn rebase(bytes: Vec<u8>, base: u64) -> (Vec<u8>, Option<String>) {
             }
         }
     }
-    let syment = tag(DT_SYMENT).unwrap_or(c.sym_size);
+    let syment = c.sym_size as usize;
     for (off, n) in symtabs {
-        for i in 0..n as usize {
-            let sym = off + i * syment as usize;
+        let fits = bytes.len().saturating_sub(off) / syment;
+        for i in 0..(n as usize).min(fits) {
+            let sym = off + i * syment;
             let shndx = r.rd(sym + c.st_shndx, 2);
             let value = r.rd(sym + c.st_value, c.w);
             let tls = r.rd(sym + c.st_info, 1) & 0xf == STT_TLS;
@@ -380,7 +384,10 @@ fn dynsym_count(r: &Rebase, hash: Option<u64>, gnu_hash: Option<u64>) -> Option<
     }
     let off = r.offset_of(gnu_hash?, 16)?;
     let (nbuckets, symoffset, bloom) = (r.rd(off, 4), r.rd(off + 4, 4), r.rd(off + 8, 4));
-    let buckets = off + 16 + bloom as usize * r.c.w;
+    let buckets = (bloom as usize).checked_mul(r.c.w)?.checked_add(off + 16)?;
+    if buckets.checked_add(4 * nbuckets as usize)? > r.src.len() {
+        return None;
+    }
     let last = (0..nbuckets as usize).map(|i| r.rd(buckets + 4 * i, 4)).max().unwrap_or(0);
     if last < symoffset {
         return Some(symoffset);
@@ -399,11 +406,14 @@ fn dynsym_count(r: &Rebase, hash: Option<u64>, gnu_hash: Option<u64>) -> Option<
 
 /// Shift each relocation's place, and the value of a relative one.
 fn relocate(r: &mut Rebase, table: u64, size: u64, ent: u64, rela: bool, gotsym: Option<u64>) {
-    let Some(base) = r.offset_of(table, size) else { return };
     let w = r.c.w;
+    let Some(base) = r.offset_of(table, size) else { return };
+    if ent < (if rela { 3 } else { 2 }) * w as u64 {
+        return;
+    }
     let (relative, jump_slot) = reloc_types(r.machine);
     let mips64el = r.machine == EM_MIPS && w == 8 && r.le;
-    for i in 0..(size / ent.max(1)) as usize {
+    for i in 0..(size / ent) as usize {
         let at = base + i * ent as usize;
         let place = r.rd(at, w);
         let info = r.rd(at + w, w);
@@ -446,16 +456,16 @@ fn relr(r: &mut Rebase, table: u64, size: u64) {
             if let Some(slot) = r.offset_of(entry, w as u64) {
                 r.shift(slot, w);
             }
-            next = entry + w as u64;
+            next = entry.wrapping_add(w as u64);
         } else {
             for bit in 1..(8 * w as u64) {
                 if (entry >> bit) & 1 == 1 {
-                    if let Some(slot) = r.offset_of(next + (bit - 1) * w as u64, w as u64) {
+                    if let Some(slot) = r.offset_of(next.wrapping_add((bit - 1) * w as u64), w as u64) {
                         r.shift(slot, w);
                     }
                 }
             }
-            next += (8 * w as u64 - 1) * w as u64;
+            next = next.wrapping_add((8 * w as u64 - 1) * w as u64);
         }
     }
 }
@@ -470,7 +480,7 @@ fn mips_got(r: &mut Rebase, got: Option<u64>, local: Option<u64>, gotsym: Option
     let w = r.c.w;
     let msb = 1u64 << (8 * w - 1);
     for i in 1..local.saturating_add(globals) {
-        let Some(slot) = r.offset_of(got + i * w as u64, w as u64) else { break };
+        let Some(slot) = i.checked_mul(w as u64).and_then(|o| got.checked_add(o)).and_then(|a| r.offset_of(a, w as u64)) else { break };
         let v = r.rd(slot, w);
         // A local entry moves even when 0 (glibc adds l_addr to each); a 0 global is an import.
         let moves = if i < local { !(i == 1 && v & msb != 0) } else { v != 0 };

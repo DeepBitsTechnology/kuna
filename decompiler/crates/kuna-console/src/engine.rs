@@ -5809,7 +5809,13 @@ pub(crate) fn bootstrap_object(
         None
     };
     let (bytes, load_notes, selected_fileset_entry) = match mapped {
-        Some(bytes) => (bytes, Vec::new(), false),
+        Some(bytes) => {
+            // A mapped thin Mach-O never reaches the rebase; say the base was ignored.
+            if let Some(note) = options.image_base.and_then(|base| kuna_analysis::loader::kuna_elfrebase::rebase(Vec::new(), base).1) {
+                kuna_analysis::loader::kuna_elfrebase::report(path, &note);
+            }
+            (bytes, Vec::new(), false)
+        }
         None => {
             // Read the image bytes once: reused for the loader AND the analysis-pass
             // object::File view (the analyzers need a parsed object the loader drops).

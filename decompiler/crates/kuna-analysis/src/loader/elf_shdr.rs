@@ -98,7 +98,7 @@ pub fn read_image_selected(
     if let Some(note) = &rebased {
         super::kuna_elfrebase::report(path, note);
     }
-    let repaired = shdr.is_some() || magic.is_some() || dirs.is_some() || rebased.is_some();
+    let repaired = shdr.is_some() || magic.is_some() || dirs.is_some();
     Ok(SelectedImage { bytes, repaired, fileset: peeled.fileset })
 }
 
@@ -268,7 +268,7 @@ fn unusable_reason(bytes: &[u8], layout: &HeaderLayout, le: bool) -> Option<Stri
 }
 
 pub(crate) fn read_uint(bytes: &[u8], off: usize, width: usize, le: bool) -> u64 {
-    let Some(slice) = bytes.get(off..off + width) else {
+    let Some(slice) = off.checked_add(width).and_then(|end| bytes.get(off..end)) else {
         return 0;
     };
     let mut v: u64 = 0;
@@ -285,7 +285,7 @@ pub(crate) fn read_uint(bytes: &[u8], off: usize, width: usize, le: bool) -> u64
 }
 
 pub(crate) fn write_uint(bytes: &mut [u8], off: usize, width: usize, le: bool, value: u64) {
-    let Some(slice) = bytes.get_mut(off..off + width) else {
+    let Some(slice) = off.checked_add(width).and_then(|end| bytes.get_mut(off..end)) else {
         return;
     };
     for i in 0..width {
