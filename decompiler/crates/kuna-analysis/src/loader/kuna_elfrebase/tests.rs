@@ -346,3 +346,64 @@ fn a_loaded_debug_section_is_image_data() {
     };
     assert_eq!(section(&out), section(&bytes));
 }
+
+/// A DWARF 4 line program (64-bit addresses, one file) with the given
+/// minimum instruction length, maximum operations per instruction and opcodes.
+fn line_program(min_len: u8, max_ops: u8, ops: &[u8]) -> Vec<u8> {
+    let mut header = vec![min_len, max_ops, 1, (-5i8) as u8, 14, 13];
+    header.extend([0, 1, 1, 1, 1, 0, 0, 0, 1, 0, 0, 1]); // standard opcode lengths
+    header.push(0); // no include directories
+    header.extend(b"a.c\0\0\0\0");
+    header.push(0); // end of file names
+    let mut unit = 4u16.to_le_bytes().to_vec();
+    unit.extend((header.len() as u32).to_le_bytes());
+    unit.extend(header);
+    unit.extend(ops);
+    let mut out = (unit.len() as u32).to_le_bytes().to_vec();
+    out.extend(unit);
+    out
+}
+
+/// `(address, op_index, end_sequence)` of every row.
+fn line_table(data: &[u8]) -> Vec<(u64, u64, bool)> {
+    let debug_line = gimli::DebugLine::new(data, gimli::LittleEndian);
+    let program = debug_line.program(gimli::DebugLineOffset(0), 8, None, None).unwrap();
+    let mut rows = program.rows();
+    let mut out = Vec::new();
+    while let Some((_, row)) = rows.next_row().unwrap() {
+        out.push((row.address(), row.op_index(), row.end_sequence()));
+    }
+    out
+}
+
+/// Rebuild `data`'s rows the way the DWARF rewrite does and read them back.
+fn rebuilt(data: &[u8]) -> Vec<(u64, u64, bool)> {
+    use gimli::write::{EndianVec, LineProgram, LineString};
+    let debug_line = gimli::DebugLine::new(data, gimli::LittleEndian);
+    let program = debug_line.program(gimli::DebugLineOffset(0), 8, None, None).unwrap();
+    let encoding = gimli::Encoding { format: gimli::Format::Dwarf32, version: 4, address_size: 8 };
+    let line_encoding = super::dwarf::byte_steps(program.header().line_encoding());
+    let mut out = LineProgram::new(encoding, line_encoding, LineString::String(b".".to_vec()), None, LineString::String(b"a.c".to_vec()), None);
+    let file = out.add_file(LineString::String(b"a.c".to_vec()), out.default_directory(), None);
+    super::dwarf::line_rows(&mut out, &[file, file], program).unwrap();
+    let mut written = gimli::write::DebugLine::from(EndianVec::new(gimli::LittleEndian));
+    out.write(&mut written, encoding, &mut Default::default(), &mut Default::default()).unwrap();
+    line_table(written.slice())
+}
+
+#[test]
+fn line_rows_survive_the_rebuild() {
+    let set_address = |a: u64| [&[0u8, 9, 2][..], &a.to_le_bytes()].concat();
+    const COPY: u8 = 1;
+    const END: [u8; 3] = [0, 1, 1];
+    // Minimum instruction length 4, then DW_LNS_fixed_advance_pc 2: a row at 0x1002.
+    let fixed = line_program(4, 1, &[set_address(0x1000), vec![COPY, 9, 2, 0, COPY, 2, 1], END.to_vec()].concat());
+    // VLIW, two operations per instruction: the sequence ends at 0x1000[1].
+    let vliw = line_program(1, 2, &[set_address(0x1000), vec![COPY, 2, 1], END.to_vec()].concat());
+    for (name, data) in [("fixed_advance_pc", fixed), ("vliw", vliw)] {
+        let source = line_table(&data);
+        assert!(source.len() >= 2, "{name}: {source:x?}");
+        assert_eq!(rebuilt(&data), source, "{name}");
+    }
+    assert_eq!(line_table(&line_program(4, 1, &[set_address(0x1000), vec![COPY, 9, 2, 0, COPY, 2, 1], END.to_vec()].concat()))[1].0, 0x1002);
+}

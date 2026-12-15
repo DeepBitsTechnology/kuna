@@ -554,8 +554,9 @@ mod dwarf {
                 // tombstone: every row after a mid-sequence set_address (GCC -O2)
                 // keeps the wrong offset. Rebuild the rows from the reader proper; a
                 // fresh conversion supplies the same file table the DIEs refer to.
+                let exact = read_unit.line_program.as_ref().map(|p| byte_steps(p.header().line_encoding()));
                 if let (Some(program), Some(mut files_only)) =
-                    (read_unit.line_program.clone(), unit.read_line_program(None, None).map_err(|e| s(&e))?)
+                    (read_unit.line_program.clone(), unit.read_line_program(None, exact).map_err(|e| s(&e))?)
                 {
                     while files_only.read_row().map_err(|e| s(&e))?.is_some() {}
                     let (mut out, files) = files_only.program();
@@ -583,9 +584,16 @@ mod dwarf {
         Ok(all)
     }
 
+    /// `encoding` with a minimum instruction length of 1, so every row offset is
+    /// encodable: `DW_LNS_fixed_advance_pc` can reach an address the source's
+    /// minimum length does not divide, and gimli's writer would truncate it.
+    pub(super) fn byte_steps(encoding: gimli::LineEncoding) -> gimli::LineEncoding {
+        gimli::LineEncoding { minimum_instruction_length: 1, ..encoding }
+    }
+
     /// Fill `out` with `program`'s rows: each sequence begins at its first row's
     /// absolute address and every row is an offset from it.
-    fn line_rows<R: gimli::Reader<Offset = usize>>(
+    pub(super) fn line_rows<R: gimli::Reader<Offset = usize>>(
         out: &mut gimli::write::LineProgram,
         files: &[gimli::write::FileId],
         program: gimli::read::IncompleteLineProgram<R>,
@@ -599,6 +607,7 @@ mod dwarf {
             });
             let offset = row.address().checked_sub(base).ok_or("a line row address decreased")?;
             if row.end_sequence() {
+                out.row().op_index = row.op_index(); // a VLIW sequence can end mid-bundle
                 out.end_sequence(offset);
                 start = None;
                 continue;
