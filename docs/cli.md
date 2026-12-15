@@ -5722,6 +5722,42 @@ A JVM class file starts with the same `CA FE BA BE` magic. It is told apart by b
 6-7, which hold its major version (45 or more) where a fat header holds the low half of
 its architecture count, and goes to the JVM engine, which refuses `--slice`.
 
+## `--image-base ADDR` — load a PIE or shared object at another base
+
+```bash
+kuna functions ./libfoo.so --json --image-base 0x400000
+kuna decompile-project ./httpd -o proj --layout per-function --image-base 0x400000
+```
+
+kuna maps an ELF at its link-time addresses, so a PIE or shared object linked at
+`0` is listed at `0x4000`, `0x7990`, and so on. Other tools load the same file
+elsewhere: angr/cle at `0x400000`, Ghidra at `0x100000`. `--image-base ADDR` (hex,
+any subcommand, exported to workers as `KUNA_IMAGE_BASE`) moves an `ET_DYN` image
+so its lowest `PT_LOAD` sits at `ADDR`. Every address kuna prints is then in that
+tool's address space: function addresses and names (`sub_400510`), `--addr`,
+`--rva`, xrefs, the export's file names, and the pointers in the C text.
+
+The rebase is applied to the input bytes before anything parses them, the way a
+prelinker would. These fields move by `ADDR` minus the lowest `p_vaddr`:
+- the entry point, and the program and section header addresses;
+- `.symtab`/`.dynsym` values, except absolute, common, TLS and zero-valued undefined ones;
+- the pointer tags of `.dynamic`;
+- every dynamic relocation's place, and the addend or stored word of a relative one;
+- a jump slot's lazy PLT word;
+- the `DT_RELR` table and the slots it covers;
+- the MIPS primary GOT, which the run-time loader relocates without records.
+
+The load prints one line on stderr:
+
+```
+[kuna] ELF rebased from 0x0 to 0x400000 (--image-base): 909 address fields shifted by 0x400000
+```
+
+An `ET_EXEC` is left at its link address, because its code holds absolute
+addresses that no relocation records. An `ET_REL` keeps its synthetic
+`0x400000` layout, and a non-ELF input is unchanged. In each case the line says
+the flag was ignored. DWARF `.debug_*` addresses are not shifted.
+
 ## `--image NAME` — one image of a dyld shared cache
 
 A dyld shared cache (`dyld_shared_cache_arm64e` and the sub-caches beside it)

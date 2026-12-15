@@ -1,0 +1,466 @@
+//! (kuna `--image-base`) Load a position-independent ELF at a chosen base.
+//!
+//! kuna maps an ELF at its link-time addresses, so a PIE or shared object linked
+//! at 0 is decompiled at 0. Another tool working on the same file may have
+//! loaded it elsewhere: angr/cle maps such an object at `0x400000`, Ghidra at
+//! `0x100000`. To compare addresses with that tool, kuna has to use the same
+//! address space.
+//!
+//! The analysis tier parses the file itself in a hundred places, so the rebase is
+//! applied to the INPUT bytes, as [`super::kuna_relocrebase`] does for a `.o`.
+//! It works like a prelinker: every field that holds an image address is
+//! shifted by `delta = base - lowest PT_LOAD p_vaddr`. That covers the ELF header
+//! entry point, the program and section headers, the `.symtab`/`.dynsym` values,
+//! the pointer tags of `.dynamic`, the dynamic relocations (`r_offset`, plus the
+//! addend or stored word of a relative one, and the lazy PLT word of a jump
+//! slot), the `DT_RELR` table and its slots, and the MIPS primary GOT, which
+//! the run-time loader relocates without relocation records. Code needs no
+//! patch, because a PIE addresses itself PC-relatively or through those slots.
+//!
+//! Only `ET_DYN` moves. An `ET_EXEC` has absolute addresses in its code that
+//! nothing records, and an `ET_REL` is already laid out at
+//! [`super::reloc_object::RELOC_BASE`]. Both are returned unchanged, with a note.
+//!
+//! shortcut: `.debug_*` DWARF addresses, `.gnu_debugdata`, Android packed
+//! relocations (`DT_ANDROID_REL*`), MIPS `.reginfo` `ri_gp_value` and MIPS
+//! `R_MIPS_REL32` records against global symbols in secondary GOTs are not
+//! shifted. Upgrade when one of them produces wrong addresses on a real input.
+
+use std::collections::HashSet;
+
+use super::elf_shdr::{read_uint, write_uint};
+
+const ET_DYN: u64 = 3;
+const PT_LOAD: u64 = 1;
+const PT_DYNAMIC: u64 = 2;
+const PT_GNU_STACK: u64 = 0x6474_e551;
+const SHF_ALLOC: u64 = 0x2;
+const SHT_SYMTAB: u64 = 2;
+const SHT_DYNAMIC: u64 = 6;
+const SHT_DYNSYM: u64 = 11;
+const SHN_UNDEF: u64 = 0;
+const SHN_ABS: u64 = 0xfff1;
+const SHN_COMMON: u64 = 0xfff2;
+const STT_TLS: u64 = 6;
+
+const EM_386: u64 = 3;
+const EM_MIPS: u64 = 8;
+const EM_PPC: u64 = 20;
+const EM_PPC64: u64 = 21;
+const EM_S390: u64 = 22;
+const EM_ARM: u64 = 40;
+const EM_SH: u64 = 42;
+const EM_SPARCV9: u64 = 43;
+const EM_X86_64: u64 = 62;
+const EM_AARCH64: u64 = 183;
+const EM_RISCV: u64 = 243;
+const EM_LOONGARCH: u64 = 258;
+
+const DT_NULL: u64 = 0;
+const DT_PLTRELSZ: u64 = 2;
+const DT_PLTGOT: u64 = 3;
+const DT_HASH: u64 = 4;
+const DT_SYMTAB: u64 = 6;
+const DT_RELA: u64 = 7;
+const DT_RELASZ: u64 = 8;
+const DT_RELAENT: u64 = 9;
+const DT_SYMENT: u64 = 11;
+const DT_REL: u64 = 17;
+const DT_RELSZ: u64 = 18;
+const DT_RELENT: u64 = 19;
+const DT_PLTREL: u64 = 20;
+const DT_JMPREL: u64 = 23;
+const DT_RELRSZ: u64 = 35;
+const DT_RELR: u64 = 36;
+const DT_GNU_HASH: u64 = 0x6fff_fef5;
+const DT_MIPS_LOCAL_GOTNO: u64 = 0x7000_000a;
+const DT_MIPS_SYMTABNO: u64 = 0x7000_0011;
+const DT_MIPS_GOTSYM: u64 = 0x7000_0013;
+
+/// `.dynamic` tags whose value is an image address (`d_ptr`). The processor
+/// range `0x7000_0000..` is per machine, see [`machine_ptr_tag`].
+const PTR_TAGS: &[u64] = &[
+    DT_PLTGOT, DT_HASH, 5 /* STRTAB */, DT_SYMTAB, DT_RELA, 12 /* INIT */, 13 /* FINI */,
+    DT_REL, DT_JMPREL, 25 /* INIT_ARRAY */, 26 /* FINI_ARRAY */, 32 /* PREINIT_ARRAY */,
+    DT_RELR, DT_GNU_HASH, 0x6fff_fef6 /* TLSDESC_PLT */, 0x6fff_fef7 /* TLSDESC_GOT */,
+    0x6fff_fef8 /* GNU_CONFLICT */, 0x6fff_fef9 /* GNU_LIBLIST */, 0x6fff_fff0 /* VERSYM */,
+    0x6fff_fffc /* VERDEF */, 0x6fff_fffe /* VERNEED */,
+];
+
+fn machine_ptr_tag(machine: u64, tag: u64) -> bool {
+    match machine {
+        // BASE_ADDRESS, CONFLICT, LIBLIST, RLD_MAP, PLTGOT.
+        EM_MIPS => matches!(tag, 0x7000_0006 | 0x7000_0008 | 0x7000_0009 | 0x7000_0016 | 0x7000_0032),
+        // DT_PPC_GOT / DT_PPC64_GLINK.
+        EM_PPC | EM_PPC64 => tag == 0x7000_0000,
+        _ => false,
+    }
+}
+
+/// `(relative, irelative, jump_slot)` relocation types for `machine`. A jump
+/// slot's stored word is a link-time PLT address only on the machines listed
+/// with one.
+fn reloc_types(machine: u64) -> (&'static [u32], Option<u32>) {
+    use object::elf as e;
+    match machine {
+        EM_X86_64 => (&[e::R_X86_64_RELATIVE, e::R_X86_64_IRELATIVE, e::R_X86_64_RELATIVE64], Some(e::R_X86_64_JUMP_SLOT)),
+        EM_386 => (&[e::R_386_RELATIVE, e::R_386_IRELATIVE], Some(e::R_386_JMP_SLOT)),
+        EM_ARM => (&[e::R_ARM_RELATIVE, e::R_ARM_IRELATIVE], Some(e::R_ARM_JUMP_SLOT)),
+        EM_AARCH64 => (&[e::R_AARCH64_RELATIVE, e::R_AARCH64_IRELATIVE], Some(e::R_AARCH64_JUMP_SLOT)),
+        EM_RISCV => (&[e::R_RISCV_RELATIVE, e::R_RISCV_IRELATIVE], Some(e::R_RISCV_JUMP_SLOT)),
+        EM_LOONGARCH => (&[e::R_LARCH_RELATIVE, e::R_LARCH_IRELATIVE], Some(e::R_LARCH_JUMP_SLOT)),
+        EM_MIPS => (&[], Some(e::R_MIPS_JUMP_SLOT)),
+        EM_PPC => (&[e::R_PPC_RELATIVE, e::R_PPC_IRELATIVE], None),
+        EM_PPC64 => (&[e::R_PPC64_RELATIVE, e::R_PPC64_IRELATIVE], None),
+        EM_S390 => (&[e::R_390_RELATIVE, e::R_390_IRELATIVE], None),
+        EM_SPARCV9 | 2 | 18 => (&[e::R_SPARC_RELATIVE, e::R_SPARC_IRELATIVE], None),
+        EM_SH => (&[e::R_SH_RELATIVE], None),
+        _ => (&[], None),
+    }
+}
+
+/// Field offsets and widths for one ELF class.
+struct Class {
+    w: usize,
+    entry: usize,
+    phoff: usize,
+    shoff: usize,
+    phentsize: usize,
+    phnum: usize,
+    shentsize: usize,
+    shnum: usize,
+    p_vaddr: usize,
+    p_paddr: usize,
+    p_offset: usize,
+    p_filesz: usize,
+    p_memsz: usize,
+    sh_flags: usize,
+    sh_addr: usize,
+    sh_offset: usize,
+    sh_size: usize,
+    sh_entsize: usize,
+    st_value: usize,
+    st_info: usize,
+    st_shndx: usize,
+    sym_size: u64,
+}
+
+const C32: Class = Class {
+    w: 4, entry: 24, phoff: 28, shoff: 32, phentsize: 42, phnum: 44, shentsize: 46, shnum: 48,
+    p_offset: 4, p_vaddr: 8, p_paddr: 12, p_filesz: 16, p_memsz: 20,
+    sh_flags: 8, sh_addr: 12, sh_offset: 16, sh_size: 20, sh_entsize: 36,
+    st_value: 4, st_info: 12, st_shndx: 14, sym_size: 16,
+};
+
+const C64: Class = Class {
+    w: 8, entry: 24, phoff: 32, shoff: 40, phentsize: 54, phnum: 56, shentsize: 58, shnum: 60,
+    p_offset: 8, p_vaddr: 16, p_paddr: 24, p_filesz: 32, p_memsz: 40,
+    sh_flags: 8, sh_addr: 16, sh_offset: 24, sh_size: 32, sh_entsize: 56,
+    st_value: 8, st_info: 4, st_shndx: 6, sym_size: 24,
+};
+
+/// The rebase in progress: reads come from the original bytes, writes go to the
+/// copy, and each word is shifted at most once.
+struct Rebase<'a> {
+    src: &'a [u8],
+    out: Vec<u8>,
+    c: &'static Class,
+    le: bool,
+    machine: u64,
+    delta: u64,
+    /// `(p_vaddr, p_offset, p_filesz)` of every `PT_LOAD`, pre-shift.
+    loads: Vec<(u64, u64, u64)>,
+    done: HashSet<usize>,
+    words: usize,
+}
+
+impl Rebase<'_> {
+    fn rd(&self, off: usize, w: usize) -> u64 {
+        read_uint(self.src, off, w, self.le)
+    }
+    fn mask(&self) -> u64 {
+        if self.c.w == 8 { u64::MAX } else { u32::MAX as u64 }
+    }
+    /// Shift the `w`-byte field at `off` by delta, once.
+    fn shift(&mut self, off: usize, w: usize) {
+        if off.saturating_add(w) > self.src.len() || !self.done.insert(off) {
+            return;
+        }
+        let v = self.rd(off, w).wrapping_add(self.delta) & self.mask();
+        write_uint(&mut self.out, off, w, self.le, v);
+        self.words += 1;
+    }
+    /// The file offset holding pre-shift address `va`, if a `PT_LOAD` backs it.
+    fn offset_of(&self, va: u64, len: u64) -> Option<usize> {
+        self.loads.iter().find_map(|&(vaddr, off, filesz)| {
+            let rel = va.checked_sub(vaddr)?;
+            (rel.checked_add(len)? <= filesz).then(|| usize::try_from(off + rel).ok()).flatten()
+        })
+    }
+}
+
+/// Rebase `bytes` so its lowest `PT_LOAD` sits at `base`. Returns the input
+/// unchanged with a note when it is not a position-independent ELF or `base` is
+/// where it already is. The note says what was done either way.
+pub fn rebase(bytes: Vec<u8>, base: u64) -> (Vec<u8>, Option<String>) {
+    if bytes.len() < 64 || &bytes[..4] != b"\x7fELF" {
+        return (bytes, Some(format!("--image-base {base:#x} ignored: not an ELF")));
+    }
+    let c = match bytes[4] {
+        1 => &C32,
+        2 => &C64,
+        _ => return (bytes, None),
+    };
+    let le = bytes[5] == 1;
+    let e_type = read_uint(&bytes, 16, 2, le);
+    if e_type != ET_DYN {
+        let kind = if e_type == 2 { "an ET_EXEC is loaded at its link address" } else { "only ET_DYN images move" };
+        return (bytes, Some(format!("--image-base {base:#x} ignored: {kind}")));
+    }
+    let phoff = read_uint(&bytes, c.phoff, c.w, le) as usize;
+    let phentsize = read_uint(&bytes, c.phentsize, 2, le) as usize;
+    let phnum = read_uint(&bytes, c.phnum, 2, le) as usize;
+    let phdrs: Vec<usize> = (0..phnum).map(|i| phoff + i * phentsize).collect();
+    let loads: Vec<(u64, u64, u64)> = phdrs
+        .iter()
+        .filter(|&&ph| read_uint(&bytes, ph, 4, le) == PT_LOAD)
+        .map(|&ph| {
+            (
+                read_uint(&bytes, ph + c.p_vaddr, c.w, le),
+                read_uint(&bytes, ph + c.p_offset, c.w, le),
+                read_uint(&bytes, ph + c.p_filesz, c.w, le),
+            )
+        })
+        .collect();
+    let Some(lowest) = loads.iter().map(|l| l.0).min() else {
+        return (bytes, Some(format!("--image-base {base:#x} ignored: no PT_LOAD segment")));
+    };
+    if lowest == base {
+        return (bytes, None);
+    }
+    let mut r = Rebase {
+        src: &bytes,
+        out: bytes.clone(),
+        c,
+        le,
+        machine: read_uint(&bytes, 18, 2, le),
+        delta: base.wrapping_sub(lowest),
+        loads,
+        done: HashSet::new(),
+        words: 0,
+    };
+
+    r.shift(c.entry, c.w);
+    let mut dynamic = None;
+    for &ph in &phdrs {
+        let p_type = r.rd(ph, 4);
+        if p_type == PT_DYNAMIC {
+            dynamic = Some((r.rd(ph + c.p_offset, c.w), r.rd(ph + c.p_filesz, c.w)));
+        }
+        let empty = r.rd(ph + c.p_vaddr, c.w) == 0 && r.rd(ph + c.p_memsz, c.w) == 0;
+        if p_type != 0 && p_type != PT_GNU_STACK && !empty {
+            r.shift(ph + c.p_vaddr, c.w);
+            r.shift(ph + c.p_paddr, c.w);
+        }
+    }
+
+    // Section headers and the symbol tables they locate.
+    let shoff = r.rd(c.shoff, c.w) as usize;
+    let shentsize = r.rd(c.shentsize, 2) as usize;
+    let mut shnum = r.rd(c.shnum, 2) as usize;
+    if shnum == 0 && shoff != 0 {
+        shnum = r.rd(shoff + c.sh_size, c.w) as usize; // extended numbering
+    }
+    let mut symtabs: Vec<(usize, u64)> = Vec::new();
+    if shoff != 0 && shentsize != 0 && shoff.saturating_add(shnum.saturating_mul(shentsize)) <= bytes.len() {
+        for i in 0..shnum {
+            let sh = shoff + i * shentsize;
+            let sh_type = r.rd(sh + 4, 4);
+            if r.rd(sh + c.sh_flags, c.w) & SHF_ALLOC != 0 {
+                r.shift(sh + c.sh_addr, c.w);
+            }
+            let (off, size) = (r.rd(sh + c.sh_offset, c.w), r.rd(sh + c.sh_size, c.w));
+            if matches!(sh_type, SHT_SYMTAB | SHT_DYNSYM) {
+                let ent = r.rd(sh + c.sh_entsize, c.w).max(1);
+                symtabs.push((off as usize, size / ent));
+            }
+            if sh_type == SHT_DYNAMIC && dynamic.is_none() {
+                dynamic = Some((off, size));
+            }
+        }
+    }
+
+    // `.dynamic`: read every tag first, then shift the pointer ones.
+    let mut tags: Vec<(u64, u64)> = Vec::new();
+    if let Some((off, size)) = dynamic {
+        let ent = 2 * c.w;
+        for i in 0..(size as usize / ent) {
+            let at = off as usize + i * ent;
+            let tag = r.rd(at, c.w);
+            if tag == DT_NULL || at + ent > bytes.len() {
+                break;
+            }
+            tags.push((tag, r.rd(at + c.w, c.w)));
+            if PTR_TAGS.contains(&tag) || machine_ptr_tag(r.machine, tag) {
+                r.shift(at + c.w, c.w);
+            }
+        }
+    }
+    let tag = |t: u64| tags.iter().find(|&&(k, _)| k == t).map(|&(_, v)| v);
+
+    // `.dynsym` located by `.dynamic`, for an image with no section headers.
+    if let Some(symtab) = tag(DT_SYMTAB) {
+        if let Some(n) = dynsym_count(&r, tag(DT_HASH), tag(DT_GNU_HASH)) {
+            if let Some(off) = r.offset_of(symtab, 0) {
+                symtabs.push((off, n));
+            }
+        }
+    }
+    let syment = tag(DT_SYMENT).unwrap_or(c.sym_size);
+    for (off, n) in symtabs {
+        for i in 0..n as usize {
+            let sym = off + i * syment as usize;
+            let shndx = r.rd(sym + c.st_shndx, 2);
+            let value = r.rd(sym + c.st_value, c.w);
+            let tls = r.rd(sym + c.st_info, 1) & 0xf == STT_TLS;
+            if !tls && shndx != SHN_ABS && shndx != SHN_COMMON && (shndx != SHN_UNDEF || value != 0) {
+                r.shift(sym + c.st_value, c.w);
+            }
+        }
+    }
+
+    // Dynamic relocations.
+    let gotsym = tag(DT_MIPS_GOTSYM);
+    let rela_plt = tag(DT_PLTREL) == Some(DT_RELA);
+    for (table, size, rela, ent) in [
+        (tag(DT_RELA), tag(DT_RELASZ), true, tag(DT_RELAENT)),
+        (tag(DT_REL), tag(DT_RELSZ), false, tag(DT_RELENT)),
+        (tag(DT_JMPREL), tag(DT_PLTRELSZ), rela_plt, None),
+    ] {
+        if let (Some(table), Some(size)) = (table, size) {
+            let ent = ent.unwrap_or((if rela { 3 } else { 2 }) * c.w as u64);
+            relocate(&mut r, table, size, ent, rela, gotsym);
+        }
+    }
+    if let (Some(table), Some(size)) = (tag(DT_RELR), tag(DT_RELRSZ)) {
+        relr(&mut r, table, size);
+    }
+    if r.machine == EM_MIPS {
+        mips_got(&mut r, tag(DT_PLTGOT), tag(DT_MIPS_LOCAL_GOTNO), gotsym, tag(DT_MIPS_SYMTABNO));
+    }
+
+    let note = format!(
+        "ELF rebased from {lowest:#x} to {base:#x} (--image-base): {} address fields shifted by {:#x}",
+        r.words, r.delta & r.mask()
+    );
+    (r.out, Some(note))
+}
+
+/// The `.dynsym` entry count, from `DT_HASH`'s `nchain` or by walking `DT_GNU_HASH`.
+fn dynsym_count(r: &Rebase, hash: Option<u64>, gnu_hash: Option<u64>) -> Option<u64> {
+    if let Some(off) = hash.and_then(|h| r.offset_of(h, 8)) {
+        return Some(r.rd(off + 4, 4));
+    }
+    let off = r.offset_of(gnu_hash?, 16)?;
+    let (nbuckets, symoffset, bloom) = (r.rd(off, 4), r.rd(off + 4, 4), r.rd(off + 8, 4));
+    let buckets = off + 16 + bloom as usize * r.c.w;
+    let last = (0..nbuckets as usize).map(|i| r.rd(buckets + 4 * i, 4)).max().unwrap_or(0);
+    if last < symoffset {
+        return Some(symoffset);
+    }
+    let chains = buckets + 4 * nbuckets as usize;
+    let mut i = last;
+    while i - symoffset < 1 << 24 {
+        let at = chains + 4 * (i - symoffset) as usize;
+        if at + 4 > r.src.len() || r.rd(at, 4) & 1 == 1 {
+            return Some(i + 1);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Shift each relocation's place, and the value of a relative one.
+fn relocate(r: &mut Rebase, table: u64, size: u64, ent: u64, rela: bool, gotsym: Option<u64>) {
+    let Some(base) = r.offset_of(table, size) else { return };
+    let w = r.c.w;
+    let (relative, jump_slot) = reloc_types(r.machine);
+    let mips64el = r.machine == EM_MIPS && w == 8 && r.le;
+    for i in 0..(size / ent.max(1)) as usize {
+        let at = base + i * ent as usize;
+        let place = r.rd(at, w);
+        let info = r.rd(at + w, w);
+        let (sym, ty) = match (w, mips64el) {
+            (4, _) => (info >> 8, (info & 0xff) as u32),
+            (_, true) => (info & 0xffff_ffff, (info >> 56) as u32),
+            _ if r.machine == EM_MIPS => (info >> 32, (info & 0xff) as u32),
+            _ => (info >> 32, (info & 0xffff_ffff) as u32),
+        };
+        r.shift(at, w);
+        let Some(slot) = r.offset_of(place, w as u64) else { continue };
+        let stored = r.rd(slot, w);
+        // MIPS REL32 against a local (below DT_MIPS_GOTSYM) holds the link-time address.
+        let mips_rel32 = r.machine == EM_MIPS && ty == object::elf::R_MIPS_REL32 && sym < gotsym.unwrap_or(1);
+        if relative.contains(&ty) || mips_rel32 {
+            if rela {
+                let addend = r.rd(at + 2 * w, w);
+                r.shift(at + 2 * w, w);
+                if stored != 0 && stored == addend {
+                    r.shift(slot, w);
+                }
+            } else {
+                r.shift(slot, w);
+            }
+        } else if Some(ty) == jump_slot && stored != 0 {
+            r.shift(slot, w);
+        }
+    }
+}
+
+/// `DT_RELR`: each address entry moves, and so does every slot it covers.
+fn relr(r: &mut Rebase, table: u64, size: u64) {
+    let Some(base) = r.offset_of(table, size) else { return };
+    let w = r.c.w;
+    let mut next = 0u64;
+    for i in 0..(size as usize / w) {
+        let at = base + i * w;
+        let entry = r.rd(at, w);
+        if entry & 1 == 0 {
+            r.shift(at, w);
+            if let Some(slot) = r.offset_of(entry, w as u64) {
+                r.shift(slot, w);
+            }
+            next = entry + w as u64;
+        } else {
+            for bit in 1..(8 * w as u64) {
+                if (entry >> bit) & 1 == 1 {
+                    if let Some(slot) = r.offset_of(next + (bit - 1) * w as u64, w as u64) {
+                        r.shift(slot, w);
+                    }
+                }
+            }
+            next += (8 * w as u64 - 1) * w as u64;
+        }
+    }
+}
+
+/// The MIPS primary GOT: ld.so adds the load bias to every local entry and
+/// binds each global one to its symbol's (or lazy stub's) address, with no
+/// relocation records. Entry 0 is the resolver and entry 1, top bit set, the
+/// module pointer; both are written at run time.
+fn mips_got(r: &mut Rebase, got: Option<u64>, local: Option<u64>, gotsym: Option<u64>, symtabno: Option<u64>) {
+    let (Some(got), Some(local)) = (got, local) else { return };
+    let globals = symtabno.zip(gotsym).map_or(0, |(n, g)| n.saturating_sub(g));
+    let w = r.c.w;
+    let msb = 1u64 << (8 * w - 1);
+    for i in 1..local.saturating_add(globals) {
+        let Some(slot) = r.offset_of(got + i * w as u64, w as u64) else { break };
+        let v = r.rd(slot, w);
+        if v != 0 && !(i == 1 && v & msb != 0) {
+            r.shift(slot, w);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

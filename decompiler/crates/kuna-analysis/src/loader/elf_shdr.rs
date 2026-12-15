@@ -89,7 +89,13 @@ pub fn read_image_selected(
     let (bytes, shdr) = tolerate_unusable_section_table(bytes);
     let (bytes, magic) = super::pe_dosmagic::tolerate_corrupt_dos_magic(bytes);
     let (bytes, dirs) = super::pe_datadirs::tolerate_oversized_data_directories(bytes);
-    let repaired = shdr.is_some() || magic.is_some() || dirs.is_some();
+    let base = kuna_decomp::kuna_loadoptions::scoped(|o| o.image_base)
+        .unwrap_or_else(kuna_decomp::kuna_loadoptions::env::image_base);
+    let (bytes, rebased) = match base {
+        Some(base) => super::kuna_elfrebase::rebase(bytes, base),
+        None => (bytes, None),
+    };
+    let repaired = shdr.is_some() || magic.is_some() || dirs.is_some() || rebased.is_some();
     Ok(SelectedImage { bytes, repaired, fileset: peeled.fileset })
 }
 
@@ -258,7 +264,7 @@ fn unusable_reason(bytes: &[u8], layout: &HeaderLayout, le: bool) -> Option<Stri
     None
 }
 
-fn read_uint(bytes: &[u8], off: usize, width: usize, le: bool) -> u64 {
+pub(crate) fn read_uint(bytes: &[u8], off: usize, width: usize, le: bool) -> u64 {
     let Some(slice) = bytes.get(off..off + width) else {
         return 0;
     };
@@ -275,7 +281,7 @@ fn read_uint(bytes: &[u8], off: usize, width: usize, le: bool) -> u64 {
     v
 }
 
-fn write_uint(bytes: &mut [u8], off: usize, width: usize, le: bool, value: u64) {
+pub(crate) fn write_uint(bytes: &mut [u8], off: usize, width: usize, le: bool, value: u64) {
     let Some(slice) = bytes.get_mut(off..off + width) else {
         return;
     };

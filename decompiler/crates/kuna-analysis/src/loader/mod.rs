@@ -77,6 +77,7 @@ mod kuna_commonalloc;
 mod kuna_sparc_relcode;
 // (kuna) `relocrebase`: rebase the load-time analysis facts of a relocatable
 // object into the loaded image's address space (GH-289).
+pub mod kuna_elfrebase;
 pub mod kuna_relocrebase;
 pub(crate) mod le;
 // (kuna) `dynrelocs`: apply a LINKED image's dynamic relocations (.rela.dyn /

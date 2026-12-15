@@ -96,7 +96,9 @@ fn main() -> ExitCode {
         return ExitCode::from(code as u8);
     }
     let mut rest = args[2..].to_vec();
-    if let Err(e) = args::take_global_image(&mut rest).and_then(|()| args::lower_deobfuscate(&mut rest)) {
+    if let Err(e) = args::take_global_image(&mut rest)
+        .and_then(|()| args::take_global_image_base(&mut rest))
+        .and_then(|()| args::lower_deobfuscate(&mut rest)) {
         eprintln!("error: {e}");
         return ExitCode::from(2);
     }
@@ -187,6 +189,8 @@ fn usage() {
          kuna --version\n\
          \n\
          --image NAME[+NAME...] (any subcommand): load those images of a dyld shared cache\n\
+         --image-base ADDR (any subcommand): load a PIE or shared-object ELF with its lowest\n\
+         PT_LOAD at ADDR (hex), e.g. 0x400000 to share angr's addresses\n\
          --follow-images N (decompile, disassemble, xrefs): also load up to N images holding\n\
          a requested address outside them (default 2)\n\
          --member [NAME] (any <binary> that is an ar archive): load that member, or list the members when no NAME follows; <lib.a>:NAME is the same selection"
