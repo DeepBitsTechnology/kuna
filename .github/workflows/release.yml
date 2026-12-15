@@ -13,24 +13,17 @@ name: Release binaries
 # Linux it carries two per architecture: the glibc build, and the static musl
 # build the plugin falls back to where the glibc one cannot start.
 #
-# Cadence: ONE release a night, batching whatever landed that day, not one per
-# merge. A busy day used to publish ~18 releases and ~18 tags.
+# Cadence (DeepBitsTechnology fork): one release per push to main, so every
+# commit DrBinary may deploy has its binaries. The fork runs no other workflow.
 #
 # No "did anything change?" guard is needed: a commit that already carries a
-# release tag reports that tag's version, so a nightly run on an unchanged main
-# computes the same MAJOR.MINOR, the `version` job sees that tag already exists,
-# and build/specs/release all skip. Quiet days cost one 30-second job and
-# publish nothing.
+# release tag reports that tag's version, so a re-run on it computes the same
+# MAJOR.MINOR, the `version` job sees that tag already exists, and
+# build/specs/release all skip.
 
 on:
-  # Nightly, 06:00 UTC (~02:00 America/New_York) -- after the day's merges.
-  schedule:
-    - cron: "0 6 * * *"
-  # A MAJOR bump is an intentional milestone, so release it the moment it lands
-  # instead of waiting for the night's run.
   push:
     branches: [main]
-    paths: [VERSION]
   # Cut a release on demand from the Actions tab (also re-runs a failed one).
   # With dry_run every job but `release` runs: the archives and the extension
   # zip are built, checked and kept as workflow artifacts, and nothing is
