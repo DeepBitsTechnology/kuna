@@ -69,8 +69,8 @@ Before this, every push to `main` released: one busy day produced **18 releases
 and 18 tags**.
 
 A change to the workflow itself is tried before it merges with a dry run from
-its branch: every job but **release** runs, the archives and the extension zip
-are left as workflow artifacts, and no tag or release is created.
+its branch: every job but **release** runs, the archive is left as a
+workflow artifact, and no tag or release is created.
 
 ```bash
 gh workflow run release.yml --ref <branch> -f dry_run=true
@@ -87,60 +87,20 @@ gh workflow run release.yml --ref <branch> -f dry_run=true
    platform-independent, so one tree serves every OS: each **build** row
    embeds it, and it also ships as an asset (for `KUNA_SPECS`, and the
    nightly's speed baseline).
-3. **build** (matrix, after **specs**) — lays the compiled tree over the
-   checkout's `specs/`, then `cargo build --release` of `kuna-cli` (with
-   `--features kuna-cli/embed-specs`) and `kuna-ghidra` for:
-   - Linux `x86_64-unknown-linux-gnu` and `aarch64-unknown-linux-gnu` (native,
-     on the `ubuntu-24.04-arm` runner)
-   - Linux `x86_64-unknown-linux-musl` and `aarch64-unknown-linux-musl` —
-     fully static builds (no glibc dependency, they run on any Linux). kuna
-     pulls in no C via a `cc`-crate dependency, so the musl targets link
-     self-contained; `rustup target add` is the only extra setup. They
-     decompile about a fifth slower than the glibc builds, which is why both
-     kinds ship.
-   - macOS `aarch64-apple-darwin` and `x86_64-apple-darwin` (the latter
-     cross-compiled on the arm64 runner)
-   - Windows `x86_64-pc-windows-msvc`
-   Each archive (`kuna-v<ver>-<os-arch>.tar.gz`, `.zip` on Windows) contains
-   `kuna`, `LICENSE`, `NOTICE` — `kuna` is self-contained: the decompiler
-   console (`decomp_dbg`) and the SLEIGH compiler (`slacomp`) are built in
-   as hidden subcommands, and `embed-specs` carries the compiled SLEIGH tree.
-   Two smoke tests assert `kuna --version` and `kuna_ghidra --version` print
-   the release version and that `kuna`, copied alone into an empty directory
-   with no spec override, decompiles a fixture. (`decomp_test_dbg` is not shipped — the
-   datatest harness only makes sense inside the repo.) The `kuna_ghidra`
-   binaries are not in the archives: each row uploads its binary as a
-   `ghidra-bin-<platform>` workflow artifact for the **ghidra-ext** job.
-4. **ghidra-ext** — packages the ready-to-install KunaDecompiler Ghidra
-   extension, `kuna-v<ver>-KunaDecompiler-ghidra_<ghidra-version>.zip`. It
-   downloads the pinned Ghidra release (version *and* full asset URL are
-   pinned in the workflow's `env`, since the asset filename embeds a build
-   date; the zip is cached with `actions/cache` under a key derived from the
-   asset filename, so bumping the URL always invalidates it), stages the seven
-   `ghidra-bin-*` binaries into the extension's `os/<platform>/` dirs
-   (restoring the exec bits that artifact upload drops), and runs Ghidra's own
-   `support/buildExtension.gradle` via the runner's preinstalled Gradle under
-   Java 21. Each Linux directory gets two: the glibc row's `kuna_ghidra`, and
-   the musl row's as `kuna_ghidra_static`, which the plugin spawns where
-   `kuna_ghidra` does not start — a glibc build needs a glibc at least as new
-   as the runner's, so alone it fails on Ubuntu 20.04, Debian 11, RHEL 8,
-   Alpine and NixOS. The job asserts with `zipinfo` that every `os/` binary is
-   in the zip and the six unix ones carry mode 0755 — Ghidra's extension
-   installer re-applies exactly those bits at install time — and with
-   `readelf` that the two static ones have no interpreter and no needed
-   library. (Gradle 9
-   normalizes archive entry modes for reproducibility, which would strip the
-   exec bits; the extension's `build.gradle` pins 0755 on the `kuna_ghidra`
-   entries explicitly, so the zip is correct under both Gradle 8 and 9.)
-   The zip is fully self-contained (`kuna_ghidra` needs no `.sla` files —
-   specs arrive over the wire), so it installs airgapped; it is version-locked
-   to the pinned Ghidra release, other 12.x installs go through the
-   installer's "Install Anyway" dialog. See
-   `integrations/ghidra/KunaDecompiler/README.md` for the install steps.
-5. **release** — `gh release create v<ver>` with all assets, tagging the built
+3. **build** (after **specs**) — lays the compiled tree over the checkout's
+   `specs/`, then `cargo build --release -p kuna-cli --features embed-specs`
+   for Linux `x86_64-unknown-linux-gnu` only (the DeepBits fork builds just
+   the platform DrBinary deploys; upstream also builds musl, arm64, macOS,
+   Windows and a KunaDecompiler Ghidra extension zip). The archive
+   (`kuna-v<ver>-linux-x86_64.tar.gz`) contains `kuna`, `LICENSE`, `NOTICE` —
+   `kuna` is self-contained: the decompiler console (`decomp_dbg`) and the
+   SLEIGH compiler (`slacomp`) are built in as hidden subcommands, and
+   `embed-specs` carries the compiled SLEIGH tree. Two smoke tests assert
+   `kuna --version` prints the release version and that `kuna`, copied alone
+   into an empty directory with no spec override, decompiles a fixture.
+4. **release** — `gh release create v<ver>` with all assets, tagging the built
    commit. This is what creates the git tag; no tags are pushed from anywhere
-   else. (It downloads only `kuna-*` artifacts — the `ghidra-bin-*` binaries
-   are inter-job plumbing, not assets.)
+   else.
 
 ## Using a released binary
 
