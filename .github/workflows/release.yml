@@ -14,7 +14,8 @@ name: Release binaries
 # build the plugin falls back to where the glibc one cannot start.
 #
 # Cadence (DeepBitsTechnology fork): one release per push to main, so every
-# commit DrBinary may deploy has its binaries. The fork runs no other workflow.
+# commit DrBinary may deploy has its binaries. Besides tests.yml, the fork runs
+# no other workflow.
 #
 # No "did anything change?" guard is needed: a commit that already carries a
 # release tag reports that tag's version, so a re-run on it computes the same
