@@ -89,8 +89,8 @@ const PTR_TAGS: &[u64] = &[
 
 fn machine_ptr_tag(machine: u64, tag: u64) -> bool {
     match machine {
-        // BASE_ADDRESS, CONFLICT, LIBLIST, RLD_MAP, PLTGOT.
-        EM_MIPS => matches!(tag, 0x7000_0006 | 0x7000_0008 | 0x7000_0009 | 0x7000_0016 | 0x7000_0032),
+        // BASE_ADDRESS, CONFLICT, LIBLIST, RLD_MAP, PLTGOT, XHASH (RLD_MAP_REL is PC-relative).
+        EM_MIPS => matches!(tag, 0x7000_0006 | 0x7000_0008 | 0x7000_0009 | 0x7000_0016 | 0x7000_0032 | 0x7000_0036),
         // DT_PPC_GOT / DT_PPC64_GLINK.
         EM_PPC | EM_PPC64 => tag == 0x7000_0000,
         _ => false,
@@ -244,8 +244,8 @@ pub fn rebase(bytes: Vec<u8>, base: u64) -> (Vec<u8>, Option<String>) {
         .map(|&ph| read_uint(&bytes, ph + c.p_vaddr, c.w, le).saturating_add(read_uint(&bytes, ph + c.p_memsz, c.w, le)))
         .max()
         .unwrap_or(lowest);
-    let limit = if c.w == 4 { 1u64 << 32 } else { u64::MAX };
-    if base.checked_add(top - lowest).is_none_or(|end| end > limit) {
+    let limit = if c.w == 4 { 1u128 << 32 } else { 1u128 << 64 };
+    if u128::from(base) + u128::from(top - lowest) > limit {
         return (bytes, Some(format!("--image-base {base:#x} ignored: the image does not fit the {}-bit address space there", 8 * c.w)));
     }
     let mut r = Rebase {
@@ -364,6 +364,13 @@ pub fn rebase(bytes: Vec<u8>, base: u64) -> (Vec<u8>, Option<String>) {
         r.words, r.delta & r.mask()
     );
     (r.out, Some(note))
+}
+
+/// Print a [`rebase`] note once per file, however the caller spelled its path:
+/// the engine and the CLI's own readers both report it.
+pub fn report(path: &str, note: &str) {
+    let key = std::fs::canonicalize(path).map_or_else(|_| path.to_string(), |p| p.display().to_string());
+    kuna_base::notes::say_once(&key, &format!("[kuna] {note}"));
 }
 
 /// The `.dynsym` entry count, from `DT_HASH`'s `nchain` or by walking `DT_GNU_HASH`.

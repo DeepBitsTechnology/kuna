@@ -95,6 +95,9 @@ pub fn read_image_selected(
         Some(base) => super::kuna_elfrebase::rebase(bytes, base),
         None => (bytes, None),
     };
+    if let Some(note) = &rebased {
+        super::kuna_elfrebase::report(path, note);
+    }
     let repaired = shdr.is_some() || magic.is_some() || dirs.is_some() || rebased.is_some();
     Ok(SelectedImage { bytes, repaired, fileset: peeled.fileset })
 }

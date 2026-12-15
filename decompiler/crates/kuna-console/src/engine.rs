@@ -5870,8 +5870,11 @@ pub(crate) fn bootstrap_object(
                 Some(base) => kuna_analysis::loader::kuna_elfrebase::rebase(bytes, base),
                 None => (bytes, None),
             };
+            if let Some(note) = &rebase_note {
+                kuna_analysis::loader::kuna_elfrebase::report(path, note);
+            }
             let load_notes: Vec<String> =
-                [shdr_note, dosmagic_note, datadir_note, rebase_note].into_iter().flatten().collect();
+                [shdr_note, dosmagic_note, datadir_note].into_iter().flatten().collect();
             (kuna_analysis::image_bytes::ImageBytes::from(bytes), load_notes, selected_fileset_entry)
         }
     };

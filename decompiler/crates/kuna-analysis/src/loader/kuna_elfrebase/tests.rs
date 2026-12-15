@@ -103,7 +103,10 @@ fn every_mips_local_got_entry_moves_even_a_zero() {
     let local = dynamic.chunks(2).find(|e| e[0] == 0x7000_000a).unwrap()[1] as usize;
     let before = words(&bytes, ".got");
     assert!(before[1..local].contains(&0), "the fixture has a zero local entry");
-    let after = words(&rebase(bytes, BASE).0, ".got");
+    let rebased = rebase(bytes.clone(), BASE).0;
+    let xhash = |b: &[u8]| words(b, ".dynamic").chunks(2).find(|e| e[0] == 0x7000_0036).unwrap()[1];
+    assert_eq!(xhash(&rebased), xhash(&bytes) + BASE as u32, "DT_MIPS_XHASH");
+    let after = words(&rebased, ".got");
     for i in 1..local {
         if !(i == 1 && before[1] & 0x8000_0000 != 0) {
             assert_eq!(after[i], before[i] + BASE as u32, "local GOT entry {i}");
@@ -120,4 +123,15 @@ fn a_base_past_the_address_space_is_refused() {
     let (out, note) = rebase(bytes.clone(), 0xffff_f000);
     assert_eq!(out, bytes, "the image would wrap past 4 GiB");
     assert!(note.unwrap().contains("ignored"));
+}
+
+#[test]
+fn an_image_may_end_at_the_top_of_the_address_space() {
+    let bytes = crate_fixture("gotcall_x86_64");
+    let f = object::File::parse(&*bytes).unwrap();
+    let span = f.segments().map(|s| s.address() + s.size()).max().unwrap();
+    let (_, note) = rebase(bytes.clone(), 0u64.wrapping_sub(span));
+    assert!(note.unwrap().contains("rebased"), "ends exactly at 2^64");
+    let (_, note) = rebase(bytes, 0u64.wrapping_sub(span) + 0x1000);
+    assert!(note.unwrap().contains("ignored"), "one page past 2^64");
 }
