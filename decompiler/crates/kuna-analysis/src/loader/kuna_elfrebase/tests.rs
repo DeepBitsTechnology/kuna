@@ -407,3 +407,26 @@ fn line_rows_survive_the_rebuild() {
     }
     assert_eq!(line_table(&line_program(4, 1, &[set_address(0x1000), vec![COPY, 9, 2, 0, COPY, 2, 1], END.to_vec()].concat()))[1].0, 0x1002);
 }
+
+#[test]
+fn an_elf32_moves_down_with_its_dwarf() {
+    // A 32-bit DWARF image linked at 0x800000, made by rebasing one up; moving it
+    // down wraps the delta, which must still land every address in range.
+    let bytes = repo_fixture("mips-import-flow/abi/calls-hard.so");
+    let (high, _) = rebase(bytes.clone(), 0x80_0000);
+    let (down, note) = rebase(high, BASE);
+    assert!(note.unwrap().contains("DWARF rewritten"));
+    assert_eq!(resolve_dwarf(&down), resolve_dwarf(&rebase(bytes, BASE).0));
+}
+
+#[test]
+fn a_line_header_gimli_cannot_write_drops_the_dwarf() {
+    let mut bytes = crate_fixture("castarith_enum_gcc_O0_x86_64");
+    let f = object::File::parse(&*bytes).unwrap();
+    let (off, _) = f.section_by_name(".debug_line").unwrap().file_range().unwrap();
+    let line_range = off as usize + 16; // DWARF 5 header: after line_base
+    assert_eq!((bytes[line_range - 1] as i8, bytes[line_range]), (-5, 14));
+    bytes[line_range] = 5; // line_base + line_range == 0: legal to read, not to write
+    let (_, note) = rebase(bytes, BASE);
+    assert!(note.unwrap().contains("DWARF dropped"));
+}

@@ -5764,9 +5764,9 @@ no code depends on, so `0x400000` and Ghidra's `0x100000` are always accepted.
 
 DWARF is re-encoded at the new base: every address inside the image in
 `.debug_info`, `.debug_line`, the range and location lists and `.debug_frame`
-moves, while offsets from a unit's base stay offsets. A linker's 0 tombstone for
-discarded code moves with the rest, so the output stays kuna's unshifted output
-plus the delta; the one exception is a DWARF 2-4 unit whose base is 0, which
+moves, while offsets from a unit's base stay offsets. In an image linked at 0, a
+linker's 0 tombstone for discarded code is an address in the image and moves
+with the rest, so the output stays kuna's unshifted output plus the delta; the one exception is a DWARF 2-4 unit whose base is 0, which
 keeps it, because its list entries are then absolute addresses that move. An
 address outside the image (the -1 tombstone) stays. Line tables are rebuilt with
 a minimum instruction length of 1, so every row address stays exact. Index sections that

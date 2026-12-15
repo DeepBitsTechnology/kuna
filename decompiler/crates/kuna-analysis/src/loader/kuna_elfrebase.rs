@@ -392,7 +392,9 @@ pub fn rebase(bytes: Vec<u8>, base: u64) -> (Vec<u8>, Option<String>) {
 
     let (words, delta) = (r.words, r.delta & r.mask());
     let mut out = r.out;
-    let dwarf = match dwarf::rebase(&bytes, &mut out, c, le, (lowest, top), delta) {
+    // The full wrapping delta: a downward move is a "negative" one that only
+    // lands back in range after the wrap, which the masked one does not.
+    let dwarf = match dwarf::rebase(&bytes, &mut out, c, le, (lowest, top), r.delta) {
         Ok(0) => String::new(),
         Ok(n) => format!("; DWARF rewritten ({n} sections)"),
         Err(e) => format!("; DWARF dropped, its addresses could not be rewritten: {e}"),
@@ -437,7 +439,10 @@ mod dwarf {
         if debug.is_empty() {
             return Ok(0);
         }
-        let written = convert(&file, le, image, delta);
+        // gimli's writer asserts on input it cannot encode; that is a reason to
+        // drop the DWARF, not to abort the load.
+        let written = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| convert(&file, le, image, delta)))
+            .unwrap_or_else(|_| Err("gimli could not encode it".into()));
         let shdr = |i: usize| {
             let shoff = read_uint(src, c.shoff, c.w, le) as usize;
             shoff + i * read_uint(src, c.shentsize, 2, le) as usize
@@ -537,6 +542,13 @@ mod dwarf {
             while let Some((mut unit, root)) = convert.read_unit().map_err(|e| s(&e))? {
                 let header = units.next().map_err(|e| s(&e))?.ok_or("unit count mismatch")?;
                 let read_unit = read.unit(header).map_err(|e| s(&e))?;
+                if let Some(program) = &read_unit.line_program {
+                    // gimli's LineProgram::new asserts these (in i8).
+                    let e = program.header().line_encoding();
+                    if e.line_base > 0 || e.line_range > 127 || i16::from(e.line_base) + i16::from(e.line_range) <= 0 {
+                        return Err(format!("a line program with line_base {} and line_range {}", e.line_base, e.line_range));
+                    }
+                }
                 unit.convert(root, &same).map_err(|e| s(&e))?;
                 // A DWARF 2-4 unit whose base is 0 has absolute range and location
                 // list entries, which gimli writes as addresses that move. Its base
