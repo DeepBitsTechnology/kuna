@@ -48,8 +48,16 @@ pub(crate) fn image_bytes_and_repairs(binary: &str, pref: SlicePref) -> Result<(
     }
     let file = std::fs::read(binary).map_err(|e| format!("{binary}: {e}"))?;
     let file = kuna_analysis::loader::macho_fat::peel_fat_image(file, pref);
+    // Diff the repaired-but-not-rebased image, so `--image-base` shifts are not called repairs.
+    let unrebased = {
+        use kuna_decomp::kuna_loadoptions::LoadOptions;
+        let _scope = LoadOptions { image_base: None, ..(*LoadOptions::in_force()).clone() }.enter();
+        kuna_analysis::loader::elf_shdr::read_image_sliced_repaired(binary, pref)
+            .map_err(|e| format!("{binary}: {e}"))?
+            .0
+    };
     let mut spans = Repairs::new();
-    for (i, &b) in bytes.iter().enumerate() {
+    for (i, &b) in unrebased.iter().enumerate() {
         if file.get(i) == Some(&b) {
             continue;
         }

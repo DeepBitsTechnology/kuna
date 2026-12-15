@@ -71,6 +71,8 @@ const DT_PLTREL: u64 = 20;
 const DT_JMPREL: u64 = 23;
 const DT_RELRSZ: u64 = 35;
 const DT_RELR: u64 = 36;
+const DT_ANDROID_RELR: u64 = 0x6fff_e000;
+const DT_ANDROID_RELRSZ: u64 = 0x6fff_e001;
 const DT_GNU_HASH: u64 = 0x6fff_fef5;
 const DT_MIPS_LOCAL_GOTNO: u64 = 0x7000_000a;
 const DT_MIPS_SYMTABNO: u64 = 0x7000_0011;
@@ -81,7 +83,7 @@ const DT_MIPS_GOTSYM: u64 = 0x7000_0013;
 const PTR_TAGS: &[u64] = &[
     DT_PLTGOT, DT_HASH, 5 /* STRTAB */, DT_SYMTAB, DT_RELA, 12 /* INIT */, 13 /* FINI */,
     DT_REL, DT_JMPREL, 25 /* INIT_ARRAY */, 26 /* FINI_ARRAY */, 32 /* PREINIT_ARRAY */,
-    DT_RELR, DT_GNU_HASH, 0x6fff_fef6 /* TLSDESC_PLT */, 0x6fff_fef7 /* TLSDESC_GOT */,
+    DT_RELR, DT_ANDROID_RELR, DT_GNU_HASH, 0x6fff_fef6 /* TLSDESC_PLT */, 0x6fff_fef7 /* TLSDESC_GOT */,
     0x6fff_fef8 /* GNU_CONFLICT */, 0x6fff_fef9 /* GNU_LIBLIST */, 0x6fff_fff0 /* VERSYM */,
     0x6fff_fffc /* VERDEF */, 0x6fff_fffe /* VERNEED */,
 ];
@@ -137,7 +139,6 @@ struct Class {
     sh_addr: usize,
     sh_offset: usize,
     sh_size: usize,
-    sh_entsize: usize,
     st_value: usize,
     st_info: usize,
     st_shndx: usize,
@@ -147,14 +148,14 @@ struct Class {
 const C32: Class = Class {
     w: 4, entry: 24, phoff: 28, shoff: 32, phentsize: 42, phnum: 44, shentsize: 46, shnum: 48,
     p_offset: 4, p_vaddr: 8, p_paddr: 12, p_filesz: 16, p_memsz: 20,
-    sh_flags: 8, sh_addr: 12, sh_offset: 16, sh_size: 20, sh_entsize: 36,
+    sh_flags: 8, sh_addr: 12, sh_offset: 16, sh_size: 20,
     st_value: 4, st_info: 12, st_shndx: 14, sym_size: 16,
 };
 
 const C64: Class = Class {
     w: 8, entry: 24, phoff: 32, shoff: 40, phentsize: 54, phnum: 56, shentsize: 58, shnum: 60,
     p_offset: 8, p_vaddr: 16, p_paddr: 24, p_filesz: 32, p_memsz: 40,
-    sh_flags: 8, sh_addr: 16, sh_offset: 24, sh_size: 32, sh_entsize: 56,
+    sh_flags: 8, sh_addr: 16, sh_offset: 24, sh_size: 32,
     st_value: 8, st_info: 4, st_shndx: 6, sym_size: 24,
 };
 
@@ -248,6 +249,11 @@ pub fn rebase(bytes: Vec<u8>, base: u64) -> (Vec<u8>, Option<String>) {
         .map(|&ph| read_uint(&bytes, ph + c.p_vaddr, c.w, le).saturating_add(read_uint(&bytes, ph + c.p_memsz, c.w, le)))
         .max()
         .unwrap_or(lowest);
+    // A loader moves an image by whole pages; an odd delta would also turn RELR
+    // addresses into bitmaps and flip ARM Thumb bits.
+    if base.wrapping_sub(lowest) % 0x1000 != 0 {
+        return (bytes, Some(format!("--image-base {base:#x} ignored: it moves the image by {:#x}, not a whole number of 4 KiB pages", base.wrapping_sub(lowest))));
+    }
     let limit = if c.w == 4 { 1u128 << 32 } else { 1u128 << 64 };
     if u128::from(base) + u128::from(top - lowest) > limit {
         return (bytes, Some(format!("--image-base {base:#x} ignored: the image does not fit the {}-bit address space there", 8 * c.w)));
@@ -308,7 +314,7 @@ pub fn rebase(bytes: Vec<u8>, base: u64) -> (Vec<u8>, Option<String>) {
     if let Some((off, size)) = dynamic {
         let ent = 2 * c.w;
         for i in 0..(size as usize / ent) {
-            let Some(at) = (off as usize).checked_add(i * ent).filter(|at| at + ent <= bytes.len()) else { break };
+            let Some(at) = (off as usize).checked_add(i * ent).filter(|at| at.checked_add(ent).is_some_and(|end| end <= bytes.len())) else { break };
             let tag = r.rd(at, c.w);
             if tag == DT_NULL {
                 break;
@@ -356,8 +362,10 @@ pub fn rebase(bytes: Vec<u8>, base: u64) -> (Vec<u8>, Option<String>) {
             relocate(&mut r, table, size, ent, rela, gotsym);
         }
     }
-    if let (Some(table), Some(size)) = (tag(DT_RELR), tag(DT_RELRSZ)) {
-        relr(&mut r, table, size);
+    for (table, size) in [(DT_RELR, DT_RELRSZ), (DT_ANDROID_RELR, DT_ANDROID_RELRSZ)] {
+        if let (Some(table), Some(size)) = (tag(table), tag(size)) {
+            relr(&mut r, table, size);
+        }
     }
     if r.machine == EM_MIPS {
         mips_got(&mut r, tag(DT_PLTGOT), tag(DT_MIPS_LOCAL_GOTNO), gotsym, tag(DT_MIPS_SYMTABNO));

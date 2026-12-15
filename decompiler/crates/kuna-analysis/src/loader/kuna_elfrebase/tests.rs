@@ -186,3 +186,18 @@ fn a_corrupt_header_neither_panics_nor_hangs() {
     let _ = std::panic::take_hook();
     assert!(failures.is_empty(), "{} failures:\n{}", failures.len(), failures[..failures.len().min(25)].join("\n"));
 }
+
+#[test]
+fn android_relr_moves_and_an_unaligned_move_is_refused() {
+    let bytes = crate_fixture("dataptrs_arch_x86_64_androidrelr.so");
+    // A slot DT_ANDROID_RELR covers; the rebase rewrites values, never file offsets.
+    let f = object::File::parse(&*bytes).unwrap();
+    let seg = f.segments().find(|s| (s.address()..s.address() + s.size()).contains(&0x3650)).unwrap();
+    let at = (seg.file_range().0 + 0x3650 - seg.address()) as usize;
+    let word = |b: &[u8]| u64::from_le_bytes(b[at..at + 8].try_into().unwrap());
+    let (out, _) = rebase(bytes.clone(), BASE);
+    assert_eq!(word(&out), word(&bytes) + BASE, "DT_ANDROID_RELR slot");
+    let (out, note) = rebase(bytes.clone(), BASE + 1);
+    assert_eq!(out, bytes);
+    assert!(note.unwrap().contains("4 KiB"));
+}

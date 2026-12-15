@@ -5744,7 +5744,7 @@ prelinker would. These fields move by `ADDR` minus the lowest `p_vaddr`:
 - the pointer tags of `.dynamic`;
 - every dynamic relocation's place, and the addend or stored word of a relative one;
 - a jump slot's lazy PLT word;
-- the `DT_RELR` table and the slots it covers;
+- the `DT_RELR` (and Android `DT_ANDROID_RELR`) table and the slots it covers;
 - the MIPS primary GOT, which the run-time loader relocates without records.
 
 The load prints one line on stderr:
@@ -5756,7 +5756,9 @@ The load prints one line on stderr:
 An `ET_EXEC` is left at its link address, because its code holds absolute
 addresses that no relocation records. An `ET_REL` keeps its synthetic
 `0x400000` layout, and a non-ELF input is unchanged. In each case the line says
-the flag was ignored. DWARF `.debug_*` addresses are not shifted.
+the flag was ignored. So is a base that would move the image by something
+other than a whole number of 4 KiB pages. DWARF `.debug_*` addresses are not
+shifted.
 
 ## `--image NAME` — one image of a dyld shared cache
 
