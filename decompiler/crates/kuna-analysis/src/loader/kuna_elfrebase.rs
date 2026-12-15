@@ -440,7 +440,9 @@ mod dwarf {
             return Ok(0);
         }
         // gimli's writer asserts on input it cannot encode; that is a reason to
-        // drop the DWARF, not to abort the load.
+        // drop the DWARF, not to abort the load. Only where panics unwind: wasm32
+        // builds abort, so enabling --image-base in kuna-wasm needs this checked
+        // up front instead.
         let written = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| convert(&file, le, image, delta)))
             .unwrap_or_else(|_| Err("gimli could not encode it".into()));
         let shdr = |i: usize| {
@@ -543,7 +545,9 @@ mod dwarf {
                 let header = units.next().map_err(|e| s(&e))?.ok_or("unit count mismatch")?;
                 let read_unit = read.unit(header).map_err(|e| s(&e))?;
                 if let Some(program) = &read_unit.line_program {
-                    // gimli's LineProgram::new asserts these (in i8).
+                    // gimli's LineProgram::new asserts line_base <= 0 and line_base +
+                    // line_range as i8 > 0; the i8 sum overflows (debug) or wraps
+                    // (release) past 127, so any such range is refused too.
                     let e = program.header().line_encoding();
                     if e.line_base > 0 || e.line_range > 127 || i16::from(e.line_base) + i16::from(e.line_range) <= 0 {
                         return Err(format!("a line program with line_base {} and line_range {}", e.line_base, e.line_range));
