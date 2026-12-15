@@ -22,9 +22,12 @@
 //! [`super::reloc_object::RELOC_BASE`]. Both are returned unchanged, with a note.
 //!
 //! DWARF is re-encoded at the new base with gimli's writer (`dwarf` below); if
-//! gimli cannot convert it, the `.debug_*` sections are emptied instead.
+//! gimli cannot convert it, or it is compressed, the `.debug_*` sections are
+//! emptied instead.
 //!
-//! shortcut: `.gnu_debugdata`, `.debug_types` type units, Android APS2-packed
+//! shortcut: the conversion keeps what kuna's DWARF pass reads. Split-DWARF
+//! skeleton links, `.debug_types` type units and `DW_AT_macros` targets do not
+//! survive it; kuna reads none of them. `.gnu_debugdata`, Android APS2-packed
 //! relocations (`DT_ANDROID_REL`/`RELA`), MIPS `.reginfo` `ri_gp_value` and MIPS
 //! `R_MIPS_REL32` records against global symbols in secondary GOTs are not
 //! shifted. Upgrade when one of them produces wrong addresses on a real input.
@@ -403,7 +406,7 @@ pub fn rebase(bytes: Vec<u8>, base: u64) -> (Vec<u8>, Option<String>) {
 /// The `.debug_*` sections, re-encoded at the new base with gimli's writer.
 mod dwarf {
     use super::{read_uint, write_uint, Class};
-    use gimli::write::{Address, EndianVec, FrameTable, Sections};
+    use gimli::write::{Address, EndianVec, FrameTable, Sections, Writer};
     use gimli::{EndianSlice, RunTimeEndian};
     use object::read::{Object, ObjectSection};
 
@@ -411,7 +414,7 @@ mod dwarf {
     const SHF_COMPRESSED: u64 = 0x800;
 
     /// Rewrite `out`'s DWARF so every address inside `image` moves by `delta`;
-    /// one outside it (0 or -1 for a discarded function) stays. Returns how many
+    /// one outside it (-1 for a discarded function) stays. Returns how many
     /// sections were written. On error every `.debug_*` section is emptied, so
     /// no unshifted address survives.
     pub(super) fn rebase(
@@ -467,37 +470,161 @@ mod dwarf {
         result
     }
 
+    /// gimli's writer, shifting every address it writes. The conversion itself
+    /// is the identity: a DWARF 2-4 range or location list entry is read as an
+    /// address even when it is an offset from the unit's base, and gimli tells
+    /// the two apart by assuming the conversion keeps values. Offsets are written
+    /// with `write_udata`, so only true addresses pass through here.
+    /// Marks an address [`Shift`] writes unchanged.
+    const KEEP: usize = usize::MAX;
+
+    #[derive(Clone)]
+    struct Shift {
+        inner: EndianVec<RunTimeEndian>,
+        image: (u64, u64),
+        delta: u64,
+    }
+
+    impl Writer for Shift {
+        type Endian = RunTimeEndian;
+        fn endian(&self) -> RunTimeEndian {
+            self.inner.endian()
+        }
+        fn len(&self) -> usize {
+            self.inner.len()
+        }
+        fn write(&mut self, bytes: &[u8]) -> gimli::write::Result<()> {
+            self.inner.write(bytes)
+        }
+        fn write_at(&mut self, offset: usize, bytes: &[u8]) -> gimli::write::Result<()> {
+            self.inner.write_at(offset, bytes)
+        }
+        fn write_address(&mut self, address: Address, size: u8) -> gimli::write::Result<()> {
+            let (lo, hi) = self.image;
+            let address = match address {
+                // `hi` is the exclusive end of the last range in the image.
+                Address::Constant(a) if (lo..=hi).contains(&a) => Address::Constant(a.wrapping_add(self.delta)),
+                Address::Symbol { symbol: KEEP, addend } => Address::Constant(addend as u64),
+                other => other,
+            };
+            self.inner.write_address(address, size)
+        }
+    }
+
     /// Read the original DWARF and write it back with shifted addresses.
-    fn convert(file: &object::File, le: bool, (lo, hi): (u64, u64), delta: u64) -> Result<Vec<(String, Vec<u8>)>, String> {
+    fn convert(file: &object::File, le: bool, image: (u64, u64), delta: u64) -> Result<Vec<(String, Vec<u8>)>, String> {
         let endian = if le { RunTimeEndian::Little } else { RunTimeEndian::Big };
-        let data: std::collections::HashMap<String, std::borrow::Cow<[u8]>> = file
-            .sections()
-            .filter_map(|s| Some((s.name().ok()?.to_string(), s.uncompressed_data().ok()?)))
-            .filter(|(name, _)| name.starts_with(".debug_"))
-            .collect();
+        let mut data = std::collections::HashMap::<String, std::borrow::Cow<[u8]>>::new();
+        for s in file.sections() {
+            let Ok(name) = s.name() else { continue };
+            if name.starts_with(".debug_") {
+                // Compressed DWARF (-gz) needs a decompressor kuna's `object` lacks;
+                // kuna does not read it without --image-base either.
+                let bytes = s.uncompressed_data().map_err(|e| format!("{name}: {e}"))?;
+                data.insert(name.to_string(), bytes);
+            }
+        }
         let load = |id: gimli::SectionId| -> Result<EndianSlice<RunTimeEndian>, gimli::Error> {
             Ok(EndianSlice::new(data.get(id.name()).map_or(&[][..], |d| &d[..]), endian))
         };
-        let shift = |a: u64| Some(Address::Constant(if (lo..hi).contains(&a) { a.wrapping_add(delta) } else { a }));
-        let read = gimli::read::Dwarf::load(load).map_err(|e| e.to_string())?;
-        let mut dwarf = gimli::write::Dwarf::from(&read, &shift).map_err(|e| e.to_string())?;
-        let mut sections = Sections::new(EndianVec::new(endian));
+        let same = |a: u64| Some(Address::Constant(a));
+        let s = |e: &dyn std::fmt::Display| e.to_string();
+        let read = gimli::read::Dwarf::load(load).map_err(|e| s(&e))?;
+        let mut dwarf = gimli::write::Dwarf::default();
+        {
+            let mut units = read.units();
+            let mut convert = dwarf.convert(&read).map_err(|e| s(&e))?;
+            while let Some((mut unit, root)) = convert.read_unit().map_err(|e| s(&e))? {
+                let header = units.next().map_err(|e| s(&e))?.ok_or("unit count mismatch")?;
+                let read_unit = read.unit(header).map_err(|e| s(&e))?;
+                unit.convert(root, &same).map_err(|e| s(&e))?;
+                // A DWARF 2-4 unit whose base is 0 has absolute range and location
+                // list entries, which gimli writes as addresses that move. Its base
+                // must stay 0, or a reader adds the delta twice. (DWARF 5 offset
+                // pairs stay offsets, so there the base moves like any address.)
+                let (root, version) = (unit.unit.root(), unit.unit.encoding().version);
+                let base = unit.unit.get_mut(root);
+                if version <= 4 {
+                    if let Some(gimli::write::AttributeValue::Address(Address::Constant(0))) = base.get(gimli::DW_AT_low_pc) {
+                        base.set(gimli::DW_AT_low_pc, gimli::write::AttributeValue::Address(Address::Symbol { symbol: KEEP, addend: 0 }));
+                    }
+                }
+                // gimli 0.33 replays each DW_LNE_set_address as 0 to make rows offsets,
+                // and its reader takes a set_address below the current address for a
+                // tombstone: every row after a mid-sequence set_address (GCC -O2)
+                // keeps the wrong offset. Rebuild the rows from the reader proper; a
+                // fresh conversion supplies the same file table the DIEs refer to.
+                if let (Some(program), Some(mut files_only)) =
+                    (read_unit.line_program.clone(), unit.read_line_program(None, None).map_err(|e| s(&e))?)
+                {
+                    while files_only.read_row().map_err(|e| s(&e))?.is_some() {}
+                    let (mut out, files) = files_only.program();
+                    line_rows(&mut out, &files, program)?;
+                    unit.set_line_program(out, files);
+                }
+            }
+        }
+        let mut sections = Sections::new(Shift { inner: EndianVec::new(endian), image, delta });
         dwarf.write(&mut sections).map_err(|e| e.to_string())?;
         if let Some(frame) = data.get(".debug_frame").filter(|d| !d.is_empty()) {
             let mut debug_frame = gimli::read::DebugFrame::new(frame, endian);
             debug_frame.set_address_size(if file.is_64() { 8 } else { 4 });
-            FrameTable::from(&debug_frame, &shift)
+            FrameTable::from(&debug_frame, &same)
                 .and_then(|t| t.write_debug_frame(&mut sections.debug_frame).map_err(Into::into))
                 .map_err(|e| format!(".debug_frame: {e}"))?;
         }
         let mut all = Vec::new();
         sections
             .for_each(|id, w| -> Result<(), ()> {
-                all.push((id.name().to_string(), w.slice().to_vec()));
+                all.push((id.name().to_string(), w.inner.slice().to_vec()));
                 Ok(())
             })
             .ok();
         Ok(all)
+    }
+
+    /// Fill `out` with `program`'s rows: each sequence begins at its first row's
+    /// absolute address and every row is an offset from it.
+    fn line_rows<R: gimli::Reader<Offset = usize>>(
+        out: &mut gimli::write::LineProgram,
+        files: &[gimli::write::FileId],
+        program: gimli::read::IncompleteLineProgram<R>,
+    ) -> Result<(), String> {
+        let mut rows = program.rows();
+        let mut start = None;
+        while let Some((_, row)) = rows.next_row().map_err(|e| e.to_string())? {
+            let base = *start.get_or_insert_with(|| {
+                out.begin_sequence(Some(Address::Constant(row.address())));
+                row.address()
+            });
+            let offset = row.address().checked_sub(base).ok_or("a line row address decreased")?;
+            if row.end_sequence() {
+                out.end_sequence(offset);
+                start = None;
+                continue;
+            }
+            *out.row() = gimli::write::LineRow {
+                address_offset: offset,
+                op_index: row.op_index(),
+                file: *files.get(row.file_index() as usize).ok_or("a line row names no file")?,
+                line: row.line().map_or(0, |l| l.get()),
+                column: match row.column() {
+                    gimli::read::ColumnType::LeftEdge => 0,
+                    gimli::read::ColumnType::Column(c) => c.get(),
+                },
+                discriminator: row.discriminator(),
+                is_statement: row.is_stmt(),
+                basic_block: row.basic_block(),
+                prologue_end: row.prologue_end(),
+                epilogue_begin: row.epilogue_begin(),
+                isa: row.isa(),
+            };
+            out.generate_row();
+        }
+        if start.is_some() {
+            return Err("a line sequence has no end".into());
+        }
+        Ok(())
     }
 
     /// Put `data` in section header `sh`: in place when it fits, else appended.
@@ -521,6 +648,8 @@ mod dwarf {
     fn empty(out: &mut [u8], sh: usize, c: &Class, le: bool) {
         write_uint(out, sh + 4, 4, le, SHT_NOBITS);
         write_uint(out, sh + c.sh_size, c.w, le, 0);
+        let flags = read_uint(out, sh + c.sh_flags, c.w, le);
+        write_uint(out, sh + c.sh_flags, c.w, le, flags & !SHF_COMPRESSED);
     }
 }
 

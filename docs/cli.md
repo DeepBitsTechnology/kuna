@@ -5764,11 +5764,15 @@ no code depends on, so `0x400000` and Ghidra's `0x100000` are always accepted.
 
 DWARF is re-encoded at the new base: every address inside the image in
 `.debug_info`, `.debug_line`, the range and location lists and `.debug_frame`
-moves, and an address outside it (the 0 or -1 a linker leaves for a discarded
-function) stays. Index sections that point into the old `.debug_info`
-(`.debug_aranges`, `.debug_pubnames`, `.gdb_index`) are emptied. If the DWARF
-cannot be converted, every `.debug_*` section is emptied, so no unshifted
-address survives, and the note ends with `DWARF dropped` and the reason.
+moves, while offsets from a unit's base stay offsets. 0 and an address outside
+the image (a linker's tombstone for discarded code) stay. Index sections that
+point into the old `.debug_info` (`.debug_aranges`, `.debug_pubnames`,
+`.gdb_index`) are emptied. If the DWARF cannot be converted, or is compressed
+(`-gz`, which kuna does not read without `--image-base` either), every
+`.debug_*` section is emptied, so no unshifted address survives, and the note
+ends with `DWARF dropped` and the reason. Split-DWARF skeleton links, DWARF 4
+type units and macro tables do not survive the conversion; kuna reads none of
+them.
 
 ## `--image NAME` — one image of a dyld shared cache
 

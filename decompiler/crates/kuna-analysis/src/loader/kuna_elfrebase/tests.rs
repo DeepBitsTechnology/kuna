@@ -224,44 +224,115 @@ fn alignment_past_a_page_size_does_not_refuse_a_base() {
     assert!(rebase(bytes, BASE).1.unwrap().contains("rebased"));
 }
 
-/// Every subprogram's `DW_AT_low_pc`, by name.
-fn dwarf_functions(bytes: &[u8]) -> std::collections::BTreeMap<String, u64> {
+/// Every address the DWARF resolves to, after gimli applies unit bases,
+/// base-address entries and offset pairs: subprogram `low_pc` by name, unit
+/// and DIE ranges, location-list ranges and line rows. Empty spans (which a
+/// writer may drop) and spans or line sequences that start inside the ELF and
+/// program headers are left out: no code lives there, and that is where a
+/// linker's 0 tombstone for discarded code, plus offsets, points.
+#[derive(Debug, PartialEq)]
+struct Resolved {
+    functions: std::collections::BTreeMap<String, u64>,
+    ranges: Vec<(u64, u64)>,
+    locations: Vec<(u64, u64)>,
+    lines: Vec<u64>,
+}
+
+fn resolve_dwarf(bytes: &[u8]) -> Resolved {
     let f = object::File::parse(bytes).unwrap();
-    let endian = gimli::RunTimeEndian::Little;
+    let (w, le) = (if f.is_64() { 8 } else { 4 }, f.is_little_endian());
+    let phoff = super::read_uint(bytes, if w == 8 { 32 } else { 28 }, w, le);
+    let headers = phoff + super::read_uint(bytes, if w == 8 { 56 } else { 44 }, 2, le) * super::read_uint(bytes, if w == 8 { 54 } else { 42 }, 2, le);
+    let low = f.segments().map(|s| object::read::ObjectSegment::address(&s)).min().unwrap();
+    let code = |a: u64| a >= headers && a.wrapping_sub(low) >= headers;
+    let endian = if f.is_little_endian() { gimli::RunTimeEndian::Little } else { gimli::RunTimeEndian::Big };
     let data = |id: gimli::SectionId| -> Result<gimli::EndianSlice<gimli::RunTimeEndian>, gimli::Error> {
         let d = f.section_by_name(id.name()).and_then(|s| s.data().ok()).unwrap_or(&[]);
         Ok(gimli::EndianSlice::new(d, endian))
     };
     let dwarf = gimli::Dwarf::load(data).unwrap();
-    let mut out = std::collections::BTreeMap::new();
+    let mut r = Resolved { functions: Default::default(), ranges: vec![], locations: vec![], lines: vec![] };
     let mut units = dwarf.units();
     while let Some(header) = units.next().unwrap() {
         let unit = dwarf.unit(header).unwrap();
+        let mut ur = dwarf.unit_ranges(&unit).unwrap();
+        while let Some(x) = ur.next().unwrap() {
+            if code(x.begin) && x.begin != x.end {
+                r.ranges.push((x.begin, x.end));
+            }
+        }
         let mut entries = unit.entries();
         while let Some(e) = entries.next_dfs().unwrap() {
-            if e.tag() != gimli::DW_TAG_subprogram {
-                continue;
+            let mut dr = dwarf.die_ranges(&unit, e).unwrap();
+            while let Some(x) = dr.next().unwrap() {
+                if code(x.begin) && x.begin != x.end {
+                    r.ranges.push((x.begin, x.end));
+                }
             }
-            let low = e.attr_value(gimli::DW_AT_low_pc).and_then(|v| dwarf.attr_address(&unit, v).ok().flatten());
-            let name = e.attr_value(gimli::DW_AT_name).and_then(|v| dwarf.attr_string(&unit, v).ok());
-            if let (Some(low), Some(name)) = (low, name) {
-                out.insert(name.to_string_lossy().into_owned(), low);
+            // Either form: a section offset, or a DWARF 5 loclistx index.
+            if let Some(mut locs) = e.attr_value(gimli::DW_AT_location).and_then(|v| dwarf.attr_locations(&unit, v).unwrap()) {
+                while let Some(l) = locs.next().unwrap() {
+                    if code(l.range.begin) && l.range.begin != l.range.end {
+                        r.locations.push((l.range.begin, l.range.end));
+                    }
+                }
+            }
+            if e.tag() == gimli::DW_TAG_subprogram {
+                let low = e.attr_value(gimli::DW_AT_low_pc).and_then(|v| dwarf.attr_address(&unit, v).ok().flatten());
+                let name = e.attr_value(gimli::DW_AT_name).and_then(|v| dwarf.attr_string(&unit, v).ok());
+                if let (Some(low), Some(name)) = (low, name) {
+                    r.functions.insert(name.to_string_lossy().into_owned(), low);
+                }
+            }
+        }
+        if let Some(program) = unit.line_program.clone() {
+            let mut rows = program.rows();
+            let mut start = None;
+            while let Some((_, row)) = rows.next_row().unwrap() {
+                if code(*start.get_or_insert(row.address())) {
+                    r.lines.push(row.address());
+                }
+                if row.end_sequence() {
+                    start = None;
+                }
             }
         }
     }
-    out
+    r
 }
 
 #[test]
 fn dwarf_addresses_move_with_the_image() {
-    let bytes = crate_fixture("regglobal_fmt_x86_64");
-    let before = dwarf_functions(&bytes);
-    assert!(before.contains_key("main"));
-    let (out, note) = rebase(bytes, BASE);
-    assert!(note.unwrap().contains("DWARF rewritten"));
-    let after = dwarf_functions(&out);
-    let moved: std::collections::BTreeMap<_, _> = before.iter().map(|(n, a)| (n.clone(), if *a == 0 { 0 } else { a + BASE })).collect();
-    assert_eq!(after, moved);
+    // GCC DWARF 4 with a mid-sequence DW_LNE_set_address; clang DWARF 5 with
+    // loclistx; big-endian MIPS32 DWARF 5 with a 0-tombstoned function; Rust.
+    for (name, bytes) in [
+        ("regglobal_fmt_x86_64", crate_fixture("regglobal_fmt_x86_64")),
+        ("narrowload_dwarf_clang_O2_x86_64", crate_fixture("narrowload_dwarf_clang_O2_x86_64")),
+        ("calls-hard.so", repo_fixture("mips-import-flow/abi/calls-hard.so")),
+        ("rust_probestack_x86_64", crate_fixture("rust_probestack_x86_64")),
+    ] {
+        let before = resolve_dwarf(&bytes);
+        assert!(!before.functions.is_empty() && !before.ranges.is_empty() && !before.lines.is_empty(), "{name}");
+        let (out, note) = rebase(bytes, BASE);
+        assert!(note.unwrap().contains("DWARF rewritten"));
+        let moved = |a: u64| a + BASE; // a tombstoned 0 moves too: kuna's output is uniformly shifted
+        let expected = Resolved {
+            functions: before.functions.iter().map(|(n, &a)| (n.clone(), moved(a))).collect(),
+            ranges: before.ranges.iter().map(|&(b, e)| (moved(b), moved(e))).collect(),
+            locations: before.locations.iter().map(|&(b, e)| (moved(b), moved(e))).collect(),
+            lines: before.lines.iter().map(|&a| moved(a)).collect(),
+        };
+        let got = resolve_dwarf(&out);
+        let diff = |what: &str, g: Vec<String>, e: Vec<String>| {
+            let bad: Vec<_> = g.iter().zip(&e).filter(|(g, e)| g != e).take(4).collect();
+            assert!(g.len() == e.len() && bad.is_empty(), "{name} {what}: {} vs {} entries, first differences (got, want) {bad:?}", g.len(), e.len());
+        };
+        let fmt = |v: &[(u64, u64)]| v.iter().map(|(b, e)| format!("{b:#x}-{e:#x}")).collect::<Vec<_>>();
+        diff("functions", got.functions.iter().map(|(n, a)| format!("{n}@{a:#x}")).collect(), expected.functions.iter().map(|(n, a)| format!("{n}@{a:#x}")).collect());
+        diff("ranges", fmt(&got.ranges), fmt(&expected.ranges));
+        diff("locations", fmt(&got.locations), fmt(&expected.locations));
+        diff("lines", got.lines.iter().map(|a| format!("{a:#x}")).collect(), expected.lines.iter().map(|a| format!("{a:#x}")).collect());
+    }
 }
 
 #[test]
