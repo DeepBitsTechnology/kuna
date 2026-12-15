@@ -49,7 +49,8 @@ pub(crate) fn take_global_image_base(argv: &mut Vec<String>) -> Result<(), Strin
             i += 1;
             continue;
         };
-        let digits = value.trim().trim_start_matches("0x").trim_start_matches("0X");
+        let value = value.trim();
+        let digits = value.strip_prefix("0x").or_else(|| value.strip_prefix("0X")).unwrap_or(value);
         let base = u64::from_str_radix(digits, 16)
             .map_err(|_| format!("--image-base: invalid address {value:?} (hex, e.g. 0x400000)"))?;
         std::env::set_var(kuna_decomp::kuna_loadoptions::IMAGE_BASE_ENV, format!("{base:#x}"));

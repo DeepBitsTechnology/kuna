@@ -90,3 +90,34 @@ fn only_et_dyn_moves() {
     assert!(out.starts_with(b"MZ"));
     assert!(note.unwrap().contains("not an ELF"));
 }
+
+#[test]
+fn every_mips_local_got_entry_moves_even_a_zero() {
+    let bytes = repo_fixture("mips-import-flow/flow-mips32r2-be-local-plain.so");
+    let words = |b: &[u8], name: &str| -> Vec<u32> {
+        let f = object::File::parse(b).unwrap();
+        let data = f.section_by_name(name).unwrap().data().unwrap().to_vec();
+        data.chunks(4).map(|w| u32::from_be_bytes(w.try_into().unwrap())).collect()
+    };
+    let dynamic = words(&bytes, ".dynamic");
+    let local = dynamic.chunks(2).find(|e| e[0] == 0x7000_000a).unwrap()[1] as usize;
+    let before = words(&bytes, ".got");
+    assert!(before[1..local].contains(&0), "the fixture has a zero local entry");
+    let after = words(&rebase(bytes, BASE).0, ".got");
+    for i in 1..local {
+        if !(i == 1 && before[1] & 0x8000_0000 != 0) {
+            assert_eq!(after[i], before[i] + BASE as u32, "local GOT entry {i}");
+        }
+    }
+}
+
+#[test]
+fn a_base_past_the_address_space_is_refused() {
+    let bytes = crate_fixture("i386_pie_nl");
+    let (out, note) = rebase(bytes.clone(), 0x1_0040_0000);
+    assert_eq!(out, bytes);
+    assert!(note.unwrap().contains("32-bit"));
+    let (out, note) = rebase(bytes.clone(), 0xffff_f000);
+    assert_eq!(out, bytes, "the image would wrap past 4 GiB");
+    assert!(note.unwrap().contains("ignored"));
+}

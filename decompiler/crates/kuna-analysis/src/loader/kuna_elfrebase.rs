@@ -238,6 +238,16 @@ pub fn rebase(bytes: Vec<u8>, base: u64) -> (Vec<u8>, Option<String>) {
     if lowest == base {
         return (bytes, None);
     }
+    let top = phdrs
+        .iter()
+        .filter(|&&ph| read_uint(&bytes, ph, 4, le) == PT_LOAD)
+        .map(|&ph| read_uint(&bytes, ph + c.p_vaddr, c.w, le).saturating_add(read_uint(&bytes, ph + c.p_memsz, c.w, le)))
+        .max()
+        .unwrap_or(lowest);
+    let limit = if c.w == 4 { 1u64 << 32 } else { u64::MAX };
+    if base.checked_add(top - lowest).is_none_or(|end| end > limit) {
+        return (bytes, Some(format!("--image-base {base:#x} ignored: the image does not fit the {}-bit address space there", 8 * c.w)));
+    }
     let mut r = Rebase {
         src: &bytes,
         out: bytes.clone(),
@@ -310,7 +320,7 @@ pub fn rebase(bytes: Vec<u8>, base: u64) -> (Vec<u8>, Option<String>) {
 
     // `.dynsym` located by `.dynamic`, for an image with no section headers.
     if let Some(symtab) = tag(DT_SYMTAB) {
-        if let Some(n) = dynsym_count(&r, tag(DT_HASH), tag(DT_GNU_HASH)) {
+        if let Some(n) = dynsym_count(&r, tag(DT_HASH), tag(DT_GNU_HASH)).or(tag(DT_MIPS_SYMTABNO)) {
             if let Some(off) = r.offset_of(symtab, 0) {
                 symtabs.push((off, n));
             }
@@ -397,18 +407,17 @@ fn relocate(r: &mut Rebase, table: u64, size: u64, ent: u64, rela: bool, gotsym:
             _ => (info >> 32, (info & 0xffff_ffff) as u32),
         };
         r.shift(at, w);
-        let Some(slot) = r.offset_of(place, w as u64) else { continue };
-        let stored = r.rd(slot, w);
         // MIPS REL32 against a local (below DT_MIPS_GOTSYM) holds the link-time address.
         let mips_rel32 = r.machine == EM_MIPS && ty == object::elf::R_MIPS_REL32 && sym < gotsym.unwrap_or(1);
-        if relative.contains(&ty) || mips_rel32 {
-            if rela {
-                let addend = r.rd(at + 2 * w, w);
-                r.shift(at + 2 * w, w);
-                if stored != 0 && stored == addend {
-                    r.shift(slot, w);
-                }
-            } else {
+        let is_relative = relative.contains(&ty) || mips_rel32;
+        let addend = r.rd(at + 2 * w, w);
+        if is_relative && rela {
+            r.shift(at + 2 * w, w); // before the place lookup: a .bss place has no file bytes
+        }
+        let Some(slot) = r.offset_of(place, w as u64) else { continue };
+        let stored = r.rd(slot, w);
+        if is_relative {
+            if !rela || (stored != 0 && stored == addend) {
                 r.shift(slot, w);
             }
         } else if Some(ty) == jump_slot && stored != 0 {
@@ -456,7 +465,9 @@ fn mips_got(r: &mut Rebase, got: Option<u64>, local: Option<u64>, gotsym: Option
     for i in 1..local.saturating_add(globals) {
         let Some(slot) = r.offset_of(got + i * w as u64, w as u64) else { break };
         let v = r.rd(slot, w);
-        if v != 0 && !(i == 1 && v & msb != 0) {
+        // A local entry moves even when 0 (glibc adds l_addr to each); a 0 global is an import.
+        let moves = if i < local { !(i == 1 && v & msb != 0) } else { v != 0 };
+        if moves {
             r.shift(slot, w);
         }
     }
