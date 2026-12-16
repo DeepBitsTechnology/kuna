@@ -267,30 +267,37 @@ pub fn elf_bytes<'a>(file: &object::File<'a>) -> Option<&'a [u8]> {
 }
 
 /// The ARM/MIPS entries an image without section headers names in its
-/// `PT_DYNAMIC` symbols, each with whether it is Thumb/MIPS16/microMIPS code (an
-/// odd value, as for section symbols, beats an even one at the same entry).
+/// `PT_DYNAMIC` symbols, each with the end of the range it states a mode for
+/// (its `st_size`, `None` when unknown) and whether it is Thumb/MIPS16/microMIPS
+/// code (an odd value, as for section symbols, beats an even one at the same
+/// entry). A sized range ends the mode with the function, so code no symbol
+/// covers (a PLT entry) keeps the default instead of the last export's mode.
 /// Empty when the image has a section table, whose symbols say this instead, or
 /// no alternate-ISA entry at all.
-pub(crate) fn isa_entries(file: &object::File) -> Vec<(u64, bool)> {
-    let mut modes = std::collections::BTreeMap::new();
+pub(crate) fn isa_entries(file: &object::File) -> Vec<(u64, Option<u64>, bool)> {
+    let mut modes: std::collections::BTreeMap<u64, (Option<u64>, bool)> = std::collections::BTreeMap::new();
     if let Some(bytes) = elf_bytes(file).filter(|_| file.sections().next().is_none()) {
-        for (addr, alternate) in bindings(file, bytes).isa {
-            *modes.entry(addr).or_insert(alternate) |= alternate;
+        for (addr, alternate, size) in bindings(file, bytes).isa {
+            let end = addr.checked_add(size).filter(|_| size > 0);
+            let mode = modes.entry(addr).or_insert((end, alternate));
+            if alternate && !mode.1 {
+                *mode = (end, true);
+            }
         }
         // The entry point states its mode the same way, symbol or not.
         let entry = file.entry();
         let arm_or_mips = file.architecture() == object::Architecture::Arm
             || super::kuna_mipsabi::is_mips(file.architecture());
         if entry != 0 && arm_or_mips {
-            modes.entry(entry & !1).or_insert(entry & 1 != 0);
+            modes.entry(entry & !1).or_insert((None, entry & 1 != 0));
         }
     }
     // A base-ISA entry only needs saying after an alternate-ISA one; an image
     // with none keeps the default and paints nothing.
-    if !modes.values().any(|&alternate| alternate) {
+    if !modes.values().any(|&(_, alternate)| alternate) {
         return Vec::new();
     }
-    modes.into_iter().collect()
+    modes.into_iter().map(|(addr, (end, alternate))| (addr, end, alternate)).collect()
 }
 
 /// The import linkage a stub can be recognized by, read from `PT_DYNAMIC` alone.

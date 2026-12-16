@@ -547,3 +547,16 @@ fn sectionless_a32_entry_point_after_a_thumb_export_stays_a32() {
         }
     }
 }
+
+/// A Thumb export's mode ends with the export: the A32 PLT entry after it, which
+/// no symbol covers, is still a stub through `ext`'s slot.
+#[test]
+fn sectionless_plt_after_a_thumb_export_stays_a32() {
+    let copy = sectionless("arm_thumb_then_plt_le32.so", "thumb-plt");
+    let rows = graph_rows(copy.to_str().unwrap());
+    let _ = std::fs::remove_file(&copy);
+    let stub = &rows[&0x168];
+    assert_eq!(stub["kind"], "thunk", "{stub}");
+    assert_eq!(stub["forwardsTo"].as_u64(), Some(0x200c), "{stub}");
+    assert_eq!(rows[&0x200c]["name"], "ext");
+}

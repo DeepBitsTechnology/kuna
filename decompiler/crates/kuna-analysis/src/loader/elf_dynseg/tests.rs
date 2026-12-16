@@ -319,7 +319,8 @@ fn sectionless_exports_come_from_the_hash_bounded_symbol_table() {
     names.sort();
     assert_eq!(names, vec![(0x1230, "clear_obj".into()), (0x124a, "dup_obj".into())]);
     assert!(found.exports.contains(&0x1230) && found.exports.contains(&0x124a));
-    assert_eq!(isa_entries(&file), vec![(0x1230, true), (0x124a, true)]);
+    // Each Thumb range ends with its function (26 and 28 bytes).
+    assert_eq!(isa_entries(&file), vec![(0x1230, Some(0x124a), true), (0x124a, Some(0x1266), true)]);
 }
 
 /// An undefined function symbol with a value names its stub: here the MIPS

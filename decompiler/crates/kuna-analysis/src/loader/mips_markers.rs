@@ -298,8 +298,8 @@ pub(crate) fn scan_mips_isa_markers(file: &object::File) -> AnalysisOutput {
     }
     // The same markers on the `PT_DYNAMIC` symbols of an image without sections;
     // an even, unmarked symbol paints the base ISA back.
-    for (addr, alternate) in super::elf_dynseg::isa_entries(file) {
-        out.context_paints.push(ContextPaint { addr, end: None, var: ISA_MODE, value: u32::from(alternate) });
+    for (addr, end, alternate) in super::elf_dynseg::isa_entries(file) {
+        out.context_paints.push(ContextPaint { addr, end, var: ISA_MODE, value: u32::from(alternate) });
     }
 
     out

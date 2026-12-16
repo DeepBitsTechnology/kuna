@@ -37,9 +37,10 @@ pub(crate) struct Bindings<'a> {
     pub functions: Vec<Function<'a>>,
     /// Import stubs named by an undefined function symbol's value.
     pub stubs: Vec<Function<'a>>,
-    /// ARM/MIPS entries of `functions` and `stubs` and whether each is in the
-    /// alternate ISA (Thumb, MIPS16, microMIPS) rather than A32/MIPS32.
-    pub isa: Vec<(u64, bool)>,
+    /// ARM/MIPS entries of `functions` and `stubs`, whether each is in the
+    /// alternate ISA (Thumb, MIPS16, microMIPS) rather than A32/MIPS32, and its
+    /// `st_size` (0 when unknown).
+    pub isa: Vec<(u64, bool, u64)>,
     pub exports: HashSet<u64>,
     pub definitions: HashSet<u64>,
     pub slots: HashSet<u64>,
@@ -126,7 +127,7 @@ fn read<'a, Elf: FileHeader<Endian = Endianness>>(
             // Keep the function extent even when the name exceeds the limit.
             let name = super::bounded_name(tail);
             if arch == object::Architecture::Arm || mips {
-                result.isa.push((addr, odd));
+                result.isa.push((addr, odd, if stub { 0 } else { sym.st_size(endian).into() }));
             }
             if stub {
                 result.stubs.push(Function { addr, size: 0, name });
