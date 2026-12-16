@@ -180,6 +180,11 @@ impl Classifier {
             // Advisory probe: a decode error or translator panic is "not a stub".
             let decoded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| prog.raw_pcode_at(at)));
             let (len, ops) = decoded.ok()?.ok()?;
+            // An instruction with no p-code is a fence, a cache or barrier hint,
+            // or a branch-target marker; only the marker (or a no-op) is linkage.
+            if ops.is_empty() && !is_marker(prog, at) {
+                return None;
+            }
             match step(&mut probe, &ops, &ctx)? {
                 Flow::Next => at = at.checked_add(u64::try_from(len).ok().filter(|&l| l > 0)?)?,
                 Flow::Jump(target) => at = self.normalize(target),
@@ -341,6 +346,15 @@ fn register_seeds(prog: &ConsoleProgram, pltgot: Option<u64>, ppc_got: Option<u6
     register_key(prog, name).map(|key| (key, Val::Const(value))).into_iter().collect()
 }
 
+/// `endbr32`/`endbr64`, `bti` or a no-op: the instructions with no semantics a
+/// linker puts in a stub.
+fn is_marker(prog: &ConsoleProgram, vma: u64) -> bool {
+    prog.disassemble_at(vma).is_ok_and(|(_, mnemonic, _)| {
+        let mnemonic = mnemonic.to_ascii_lowercase();
+        mnemonic.starts_with("endbr") || mnemonic == "bti" || mnemonic == "nop"
+    })
+}
+
 /// Whether `key` holds (part of) an input parameter of the default calling convention.
 fn is_parameter(prog: &ConsoleProgram, key: &Key) -> bool {
     let arch = prog.arch();
@@ -436,6 +450,9 @@ fn write(state: &mut Vec<(Key, Val)>, out: &RawPcodeVarnode, val: Option<Val>) {
 fn step(probe: &mut Probe, ops: &[RawPcodeOp], ctx: &Ctx) -> Option<Flow> {
     let Probe { state, dirty, fresh, wrote } = probe;
     let Ctx { slots, resolver, word, mode_bits, memory } = *ctx;
+    // A user operation with no result does something the probe cannot see (a
+    // cache flush); only the jump instruction's own ISA-mode switch may.
+    let mut side_effect = false;
     for op in ops {
         for v in op.inputs.iter().filter(|v| v.space == "register") {
             fresh.retain(|k| !overlaps(k, v));
@@ -480,6 +497,10 @@ fn step(probe: &mut Probe, ops: &[RawPcodeOp], ctx: &Ctx) -> Option<Flow> {
                 Some((a, _)) => op.output.as_ref().and_then(|out| memory(a, out.size)).map(Val::Loaded),
                 None => None,
             },
+            "CALLOTHER" if op.output.is_none() => {
+                side_effect = true;
+                None
+            }
             // An authentication or mode-bit clear hands back the pointer it was given.
             "CALLOTHER" => op.inputs.iter().skip(1).find_map(|v| match read(state, v, slots, word) {
                 Some(Val::Slot(s)) => Some(Val::Slot(s)),
@@ -531,7 +552,7 @@ fn step(probe: &mut Probe, ops: &[RawPcodeOp], ctx: &Ctx) -> Option<Flow> {
             write(state, out, val);
         }
     }
-    Some(Flow::Next)
+    (!side_effect).then_some(Flow::Next)
 }
 
 /// The `[start, end)` VMA ranges of every import-stub section (nonzero size).
@@ -712,6 +733,26 @@ mod tests {
             op("BRANCHIND", None, vec![vn("register", 0x0, 2)]),
         ]];
         assert_eq!(run(&truncated, &[0x100], &no_memory).0, None);
+    }
+
+    /// A user operation with no result (`clflush`) is work unless it belongs to
+    /// the jump itself, as the MIPS/ARM ISA-mode switch does.
+    #[test]
+    fn a_resultless_user_op_is_work_outside_the_jump() {
+        let flush = vec![
+            vec![op("CALLOTHER", None, vec![c(0x10), reg(0x38)])],
+            vec![
+                op("LOAD", Some(reg(0x0)), vec![vn("const", 3, 8), c(0x100)]),
+                op("BRANCHIND", None, vec![reg(0x0)]),
+            ],
+        ];
+        assert_eq!(run(&flush, &[0x100], &no_memory).0, None);
+        let switch = vec![vec![
+            op("LOAD", Some(reg(0x0)), vec![vn("const", 3, 8), c(0x100)]),
+            op("CALLOTHER", None, vec![c(0x3e), vn("register", 0x69, 1)]),
+            op("BRANCHIND", None, vec![reg(0x0)]),
+        ]];
+        assert_eq!(run(&switch, &[0x100], &no_memory).0, Some(Flow::Slot(0x100)));
     }
 
     /// A memory operand counts like a load: only a whole pointer read from the

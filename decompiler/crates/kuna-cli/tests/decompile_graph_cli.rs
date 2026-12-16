@@ -460,11 +460,14 @@ fn sectioned_images_and_wrappers_keep_their_kinds() {
             assert_eq!(row["kind"], "normal", "{row}");
         }
     }
-    // `mov al, 1` (a variadic call's vector count) and `and rax, -3` before the
+    // `mov al, 1` (a variadic call's vector count), a cache flush or fence, and `and rax, -3` before the
     // jump make a wrapper too; a bare `jmp [ext@GOT]` at h is a stub whose slot
     // row is named by its relocation, not by h.
-    let cases: [(usize, &[u8], &str); 3] = [
+    let cases: [(usize, &[u8], &str); 5] = [
         (0x1134, &[0xb0, 0x01, 0x90], "normal"),
+        // `clflush (%rax)` and `mfence` do work the p-code cannot show.
+        (0x1134, &[0x0f, 0xae, 0x38], "normal"),
+        (0x1134, &[0x0f, 0xae, 0xf0], "normal"),
         (0x1130, &[0x48, 0x8b, 0x05, 0x81, 0x2e, 0x00, 0x00, 0x48, 0x83, 0xe0, 0xfd, 0xff, 0xe0], "normal"),
         (0x1130, &[0xff, 0x25, 0x82, 0x2e, 0x00, 0x00], "thunk"),
     ];
