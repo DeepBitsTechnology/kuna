@@ -258,8 +258,15 @@ fn export(args: &Args, label: &str) -> Result<String, String> {
             .shape(&prog, &entries[index].name, veneer)
             .1
             .or_else(|| {
-                let thunk = function_kind(&prog, &classifier, &entries[index], true) == "thunk";
-                graph.veneer_slot(veneer).filter(|&slot| thunk && classifier.is_import_slot(slot))
+                // A stub the lone-jump rule classified first (`jmp [slot]`, i386
+                // `jmp *off(%ebx)`): its slot, decoded or probed.
+                if function_kind(&prog, &classifier, &entries[index], true) != "thunk" {
+                    return None;
+                }
+                graph
+                    .veneer_slot(veneer)
+                    .filter(|&slot| classifier.is_import_slot(slot))
+                    .or_else(|| classifier.import_stub_slot(&prog, veneer))
             })
         else {
             continue;
@@ -302,7 +309,7 @@ fn export(args: &Args, label: &str) -> Result<String, String> {
             })
             .collect(),
     );
-    let edges = edges_json(&graph, &known);
+    let edges = edges_json(&graph, &known, &stubs.slots);
     let edge_count = match &edges {
         Json::Array(values) => values.len(),
         _ => 0,
@@ -497,19 +504,27 @@ fn parameters(result: Option<&FuncResult>) -> Json {
 /// is the row set this document actually rendered, which is the snapshot taken
 /// before the decompile loop ran; filtering against it is what keeps the
 /// guarantee if a pass names a function while decompiling.
-fn edges_json(graph: &CallGraph, known: &BTreeSet<u64>) -> Json {
+/// `stub_slots` adds the `jump` edge of each forwarding relation the call graph
+/// did not decode (a probed stub to its slot), after the stub's own edges.
+fn edges_json(graph: &CallGraph, known: &BTreeSet<u64>, stub_slots: &BTreeMap<u64, u64>) -> Json {
     let mut edges = Vec::new();
     for &caller in known {
-        for (order, (callee, kind)) in graph
+        let mut callees: Vec<(u64, &str)> = graph
             .callees_of(caller)
             .into_iter()
             .filter(|(callee, _)| known.contains(callee))
-            .enumerate()
-        {
+            .map(|(callee, kind)| (callee, kind.as_str()))
+            .collect();
+        if let Some(&slot) = stub_slots.get(&caller) {
+            if !callees.contains(&(slot, "jump")) {
+                callees.push((slot, "jump"));
+            }
+        }
+        for (order, (callee, kind)) in callees.into_iter().enumerate() {
             edges.push(Json::Object(vec![
                 ("callerAddress".into(), number(caller)),
                 ("calleeAddress".into(), number(callee)),
-                ("kind".into(), Json::Str(kind.as_str().into())),
+                ("kind".into(), Json::Str(kind.into())),
                 ("calleeOrder".into(), number(order as u64)),
             ]));
         }

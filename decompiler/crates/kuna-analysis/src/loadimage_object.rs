@@ -1231,7 +1231,9 @@ impl ObjectLoadImage {
                 &file, bytes, bindings.as_ref().filter(|_| mips_linkage.is_none()));
             segment_stubs = from_segments;
             // The exports `PT_DYNAMIC` defines, for an image whose `.dynsym` is not a section.
-            for sym in bindings.iter().flat_map(|b| b.functions.iter().chain(&b.stubs)) {
+            // Stubs named by undefined symbols only where the sections cannot name them.
+            let sectionless = file.sections().next().is_none();
+            for sym in bindings.iter().flat_map(|b| b.functions.iter().chain(b.stubs.iter().filter(|_| sectionless))) {
                 let Some(raw_name) = sym.name else { continue };
                 let name = crate::loader::elf_plt::strip_version(raw_name);
                 if name.is_empty() { continue; }

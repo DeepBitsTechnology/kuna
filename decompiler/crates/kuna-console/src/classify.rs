@@ -67,6 +67,8 @@ pub struct Classifier {
     /// passes its symbol index in, and the index → slot map
     /// ([`ImportSlots::mips_got`](kuna_analysis::loader::elf_dynseg::ImportSlots)).
     lazy: Option<Lazy>,
+    /// Pointer width in bytes (ELF class).
+    word: u32,
 }
 
 /// See [`Classifier::lazy`].
@@ -106,7 +108,7 @@ impl Classifier {
 
         let mut stub_ranges = Vec::new();
         let mut imports = BTreeSet::new();
-        let (mut slots, mut seeds, mut lazy) = (HashSet::new(), Vec::new(), None);
+        let (mut slots, mut seeds, mut lazy, mut word) = (HashSet::new(), Vec::new(), None, 8);
         if let Some(f) = file {
             collect_stub_ranges(f, &mut stub_ranges);
             collect_imports(f, &mut imports);
@@ -118,9 +120,10 @@ impl Classifier {
                     Some(Lazy { t8: register_key(prog, "t8")?, got, local, gotsym, word })
                 });
                 slots = linkage.slots;
+                word = if f.is_64() { 8 } else { 4 };
             }
         }
-        Classifier { arm, stub_ranges, imports, entries, slots, seeds, lazy }
+        Classifier { arm, stub_ranges, imports, entries, slots, seeds, lazy, word }
     }
 
     /// Whether `vma` is a relocated import slot of an image without section headers.
@@ -144,24 +147,30 @@ impl Classifier {
         if self.slots.is_empty() {
             return None;
         }
-        let mut state = self.seeds.clone();
-        let (mut dirty, mut fresh) = (false, Vec::new());
+        let mut probe = Probe { state: self.seeds.clone(), ..Probe::default() };
+        let memory = |a, size| read_word(prog, a, size);
+        let ctx = Ctx { slots: &self.slots, resolver: self.lazy.as_ref().map(|lazy| lazy.got), word: self.word, memory: &memory };
         let mut at = self.normalize(vma);
         for _ in 0..MAX_STUB_INSNS {
             // Advisory probe: a decode error or translator panic is "not a stub".
             let decoded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| prog.raw_pcode_at(at)));
             let (len, ops) = decoded.ok()?.ok()?;
-            let resolver = self.lazy.as_ref().map(|lazy| lazy.got);
-            let memory = |a, size| read_word(prog, a, size);
-            match step(&mut state, &mut dirty, &mut fresh, &ops, &self.slots, resolver, &memory)? {
+            match step(&mut probe, &ops, &ctx)? {
                 Flow::Next => at = at.checked_add(u64::try_from(len).ok().filter(|&l| l > 0)?)?,
                 Flow::Jump(target) => at = self.normalize(target),
-                Flow::Slot(slot) => return (!dirty && !passes_arguments(&state, &fresh, slot)).then_some(slot),
+                // A stub hands its caller's arguments on untouched: it writes no
+                // parameter register of the calling convention.
+                Flow::Slot(slot) => {
+                    let clean = !probe.dirty
+                        && !passes_arguments(&probe, slot)
+                        && !probe.wrote.iter().any(|k| is_parameter(prog, k));
+                    return clean.then_some(slot);
+                }
                 // The lazy-binding protocol hands the resolver the caller's `$ra`
                 // in `$t7`, so that copy does not make the stub do work.
                 Flow::Lazy => {
                     let lazy = self.lazy.as_ref()?;
-                    let Some(&(_, Val::Const(index))) = state.iter().rev().find(|(k, _)| *k == lazy.t8) else {
+                    let Some(&(_, Val::Const(index))) = probe.state.iter().rev().find(|(k, _)| *k == lazy.t8) else {
                         return None;
                     };
                     let entry = lazy.local.checked_add(index.checked_sub(lazy.gotsym)?)?;
@@ -234,6 +243,30 @@ const MAX_STUB_INSNS: usize = 6;
 /// A storage location: space name, offset, size.
 type Key = (String, u64, u32);
 
+/// What the probe has learned so far along one stub.
+#[derive(Default)]
+struct Probe {
+    /// What each location holds.
+    state: Vec<(Key, Val)>,
+    /// A register (wider than a flag) holds a value computed from the caller's state.
+    dirty: bool,
+    /// Registers written and not read since.
+    fresh: Vec<Key>,
+    /// Every register written.
+    wrote: Vec<Key>,
+}
+
+/// The image facts [`step`] reads.
+#[derive(Clone, Copy)]
+struct Ctx<'a> {
+    slots: &'a HashSet<u64>,
+    /// The MIPS lazy resolver slot, `GOT[0]`.
+    resolver: Option<u64>,
+    /// Pointer width in bytes.
+    word: u32,
+    memory: &'a dyn Fn(u64, u32) -> Option<u64>,
+}
+
 /// What the probe knows a location holds.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Val {
@@ -275,6 +308,16 @@ fn register_seeds(prog: &ConsoleProgram, pltgot: Option<u64>, ppc_got: Option<u6
         _ => return Vec::new(),
     };
     register_key(prog, name).map(|key| (key, Val::Const(value))).into_iter().collect()
+}
+
+/// Whether `key` holds (part of) an input parameter of the default calling convention.
+fn is_parameter(prog: &ConsoleProgram, key: &Key) -> bool {
+    let arch = prog.arch();
+    let (Some(model), Some(space)) = (arch.default_fp(), arch.manage().get_space_by_name(&key.0)) else {
+        return false;
+    };
+    let at = kuna_base::address::Address::new(std::rc::Rc::clone(space), key.1);
+    model.possible_input_param(&at, key.2 as i32)
 }
 
 fn register_key(prog: &ConsoleProgram, name: &str) -> Option<Key> {
@@ -327,9 +370,9 @@ fn overlaps((space, off, size): &Key, v: &RawPcodeVarnode) -> bool {
 /// other than the slot's address (an argument), or a value it computed. GNU
 /// stubs leave only the slot's address behind (A32 `ip`, AArch64 `x16`, MIPS
 /// `t8`), for the lazy resolver.
-fn passes_arguments(state: &[(Key, Val)], fresh: &[Key], slot: u64) -> bool {
-    fresh.iter().filter(|k| k.2 > 1).any(|k| {
-        match state.iter().rev().find(|(held, _)| held == k).map(|&(_, val)| val) {
+fn passes_arguments(probe: &Probe, slot: u64) -> bool {
+    probe.fresh.iter().filter(|k| k.2 > 1).any(|k| {
+        match probe.state.iter().rev().find(|(held, _)| held == k).map(|&(_, val)| val) {
             Some(Val::Const(c) | Val::Loaded(c)) => c != slot,
             Some(Val::Derived) => true,
             _ => false,
@@ -356,15 +399,9 @@ fn write(state: &mut Vec<(Key, Val)>, out: &RawPcodeVarnode, val: Option<Val>) {
 /// address a slot but is never jumped to, since a pointer in the file is not
 /// the one the loader leaves there. `resolver` is the MIPS `GOT[0]`: loading it
 /// gives [`Val::Resolver`], and an indirect call to that is [`Flow::Lazy`].
-fn step(
-    state: &mut Vec<(Key, Val)>,
-    dirty: &mut bool,
-    fresh: &mut Vec<Key>,
-    ops: &[RawPcodeOp],
-    slots: &HashSet<u64>,
-    resolver: Option<u64>,
-    memory: &dyn Fn(u64, u32) -> Option<u64>,
-) -> Option<Flow> {
+fn step(probe: &mut Probe, ops: &[RawPcodeOp], ctx: &Ctx) -> Option<Flow> {
+    let Probe { state, dirty, fresh, wrote } = probe;
+    let Ctx { slots, resolver, word, memory } = *ctx;
     for op in ops {
         for v in op.inputs.iter().filter(|v| v.space == "register") {
             fresh.retain(|k| !overlaps(k, v));
@@ -399,7 +436,8 @@ fn step(
             "BRANCH" | "CBRANCH" | "CALL" | "CALLIND" | "RETURN" | "STORE" => return None,
             "COPY" => input(0),
             "LOAD" => match num(1) {
-                Some((a, _)) if slots.contains(&a) => Some(Val::Slot(a)),
+                // Only a whole pointer is the import's address.
+                Some((a, _)) if slots.contains(&a) => op.output.as_ref().filter(|out| out.size == word).map(|_| Val::Slot(a)),
                 Some((a, _)) if resolver == Some(a) => Some(Val::Resolver),
                 Some((a, _)) => op.output.as_ref().and_then(|out| memory(a, out.size)).map(Val::Loaded),
                 None => None,
@@ -413,7 +451,7 @@ fn step(
             "INT_AND" if pointer(1) && mode_mask(0) => input(1),
             "INT_AND" if pointer(0) && mode_mask(1) => input(0),
             "INT_ZEXT" if pointer(0) => input(0),
-            "SUBPIECE" if pointer(0) && op.output.as_ref().is_some_and(|out| out.size >= 4) => {
+            "SUBPIECE" if pointer(0) && op.output.as_ref().is_some_and(|out| out.size >= word) => {
                 input(0).filter(|_| num(1) == Some((0, false)))
             }
             "INT_ADD" => binary(&|a, b| a.wrapping_add(b)),
@@ -442,6 +480,7 @@ fn step(
             if out.space == "register" {
                 fresh.retain(|k| !overlaps(k, out));
                 fresh.push(key(out));
+                wrote.push(key(out));
             }
             let val = match val {
                 Some(Val::Const(c)) => Some(Val::Const(mask(c, out.size))),
@@ -542,18 +581,19 @@ mod tests {
     /// Run whole instructions the way [`Classifier::import_stub_slot`] does.
     fn run(insns: &[Vec<RawPcodeOp>], slots: &[u64], memory: &dyn Fn(u64, u32) -> Option<u64>) -> (Option<Flow>, bool) {
         let slots: HashSet<u64> = slots.iter().copied().collect();
-        let (mut state, mut dirty, mut fresh) = (Vec::new(), false, Vec::new());
+        let mut probe = Probe::default();
+        let ctx = Ctx { slots: &slots, resolver: Some(0x9000), word: 4, memory };
         for insn in insns {
-            match step(&mut state, &mut dirty, &mut fresh, insn, &slots, Some(0x9000), memory) {
+            match step(&mut probe, insn, &ctx) {
                 Some(Flow::Next) => continue,
                 Some(Flow::Slot(slot)) => {
-                    let dirty = dirty || passes_arguments(&state, &fresh, slot);
+                    let dirty = probe.dirty || passes_arguments(&probe, slot);
                     return (Some(Flow::Slot(slot)), dirty);
                 }
-                other => return (other, dirty),
+                other => return (other, probe.dirty),
             }
         }
-        (Some(Flow::Next), dirty)
+        (Some(Flow::Next), probe.dirty)
     }
 
     fn no_memory(_: u64, _: u32) -> Option<u64> {
@@ -625,6 +665,12 @@ mod tests {
         assert_eq!(run(&masked(0xffff_fffe), &[0x100], &no_memory).0, Some(Flow::Slot(0x100)));
         assert_eq!(run(&masked(0xffff_0000), &[0x100], &no_memory).0, None);
         assert_eq!(run(&masked(0), &[0x100], &no_memory).0, None);
+        // Half of a pointer (`mov eax, [slot]` on a 64-bit image) is not it.
+        let truncated = vec![vec![
+            op("LOAD", Some(vn("register", 0x0, 2)), vec![vn("const", 3, 8), c(0x100)]),
+            op("BRANCHIND", None, vec![vn("register", 0x0, 2)]),
+        ]];
+        assert_eq!(run(&truncated, &[0x100], &no_memory).0, None);
     }
 
     /// A MIPS16 entry takes its slot's address from a literal pool. The word read

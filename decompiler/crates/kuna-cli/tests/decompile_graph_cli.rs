@@ -340,7 +340,15 @@ fn a_macho_entry_point_row_is_flagged() {
 /// ships many ELFs: everything kuna learns about it comes from the program
 /// headers and `PT_DYNAMIC`.
 fn sectionless(name: &str, test: &str) -> PathBuf {
+    sectionless_patched(name, test, &[])
+}
+
+/// [`sectionless`], with `patches` of `(file offset, bytes)` applied.
+fn sectionless_patched(name: &str, test: &str, patches: &[(usize, &[u8])]) -> PathBuf {
     let mut bytes = std::fs::read(fixture(name)).expect("read fixture");
+    for (at, patch) in patches {
+        bytes[*at..*at + patch.len()].copy_from_slice(patch);
+    }
     let (shoff, shnum) = if bytes[4] == 2 { (0x28..0x30, 0x3a..0x40) } else { (0x20..0x24, 0x2e..0x34) };
     bytes[shoff].fill(0);
     bytes[shnum].fill(0);
@@ -369,6 +377,7 @@ fn sectionless_import_stubs_are_thunks_through_their_slots() {
         "plt_import_aarch64",
         "plt_import_x86_64",
         "dynseg_plt_x86_64",
+        "i386_pie_nl",
         "plt_import_aarch64_bti_pac",
         "plt_import_aarch64_lld_pauth",
         "plt_mips32",
@@ -377,8 +386,13 @@ fn sectionless_import_stubs_are_thunks_through_their_slots() {
     ] {
         let sectioned = graph_rows(&fixture(name));
         let copy = sectionless(name, "stubs");
-        let stripped = graph_rows(copy.to_str().unwrap());
+        let document = graph(&[copy.to_str().unwrap(), "--functions", "zz_none"]);
         let _ = std::fs::remove_file(&copy);
+        let edges = rows(&document, "edges");
+        let stripped: std::collections::BTreeMap<u64, Value> = rows(&document, "functions")
+            .into_iter()
+            .map(|row| (row["address"].as_u64().unwrap(), row))
+            .collect();
         let mut stubs = 0;
         for (address, row) in &sectioned {
             let Some(twin) = stripped.get(address) else { continue };
@@ -391,6 +405,12 @@ fn sectionless_import_stubs_are_thunks_through_their_slots() {
             let slot = twin["forwardsTo"].as_u64().unwrap_or_else(|| panic!("{name} @ {address:#x}: {twin}"));
             let target = stripped.get(&slot).unwrap_or_else(|| panic!("{name}: no row for slot {slot:#x}"));
             assert_eq!(target["kind"], "import", "{name}: {target}");
+            assert!(
+                edges.iter().any(|e| e["callerAddress"].as_u64() == Some(*address)
+                    && e["calleeAddress"].as_u64() == Some(slot)
+                    && e["kind"] == "jump"),
+                "{name}: no jump edge {address:#x} -> {slot:#x}"
+            );
         }
         assert!(stubs > 0, "{name}: no stub survived in both documents");
     }
@@ -428,7 +448,9 @@ fn sectioned_images_and_wrappers_keep_their_kinds() {
     for address in [0x1110u64, 0x1120] {
         assert_eq!(sectioned[&address]["kind"], "normal", "{}", sectioned[&address]);
     }
-    let copy = sectionless("gottailcall_x86_64.so", "wrappers");
+    // h's `add edi, 1` becomes `mov dil, 42`: every value known, but it sets a
+    // parameter register, so h is still a wrapper (its slot is the import `ext`).
+    let copy = sectionless_patched("gottailcall_x86_64.so", "wrappers", &[(0x1134, &[0x40, 0xb7, 0x2a])]);
     let stripped = graph_rows(copy.to_str().unwrap());
     let _ = std::fs::remove_file(&copy);
     // fwd3/tick jump through GLOB_DAT slots of functions the image defines; g/h
