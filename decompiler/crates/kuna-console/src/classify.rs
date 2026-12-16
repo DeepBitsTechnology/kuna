@@ -123,6 +123,10 @@ impl Classifier {
                 lazy = linkage.mips_got.and_then(|(got, local, gotsym, word)| {
                     Some(Lazy { t7: register_key(prog, "t7")?, t8: register_key(prog, "t8")?, got, local, gotsym, word })
                 });
+                // A lazy stub must hand the resolver its caller's `$ra`.
+                if let Some(ra) = lazy.as_ref().and_then(|_| register_key(prog, "ra")) {
+                    seeds.push((ra, Val::ReturnAddress));
+                }
                 slots = linkage.slots;
                 slot_names = linkage
                     .names
@@ -168,10 +172,12 @@ impl Classifier {
             Some("PowerPC") => 3,
             _ => 0,
         };
+        let value_reg = |k: &Key| is_value_register(prog, k);
         let ctx = Ctx {
             slots: &self.slots,
             resolver: self.lazy.as_ref().map(|lazy| lazy.got),
             word: self.word,
+            value_reg: &value_reg,
             mode_bits,
             memory: &memory,
         };
@@ -192,15 +198,18 @@ impl Classifier {
                 // parameter register of the calling convention.
                 Flow::Slot(slot) => {
                     let clean = probe.dirty.is_empty()
-                        && !passes_arguments(&probe, slot)
+                        && !passes_arguments(&probe, slot, &value_reg)
                         && !probe.wrote.iter().any(|k| is_parameter(prog, k));
                     return clean.then_some(slot);
                 }
-                // The lazy-binding protocol hands the resolver the caller's `$ra`
-                // in `$t7`; that copy is the only caller state a lazy stub may move.
+                // The lazy-binding protocol hands the resolver the caller's `$ra` in `$t7`.
                 Flow::Lazy => {
                     let lazy = self.lazy.as_ref()?;
-                    if probe.wrote.iter().any(|k| is_parameter(prog, k)) || probe.dirty.iter().any(|k| *k != lazy.t7) {
+                    let t7 = probe.state.iter().rev().find(|(k, _)| *k == lazy.t7).map(|&(_, val)| val);
+                    if probe.wrote.iter().any(|k| is_parameter(prog, k))
+                        || !probe.dirty.is_empty()
+                        || t7 != Some(Val::ReturnAddress)
+                    {
                         return None;
                     }
                     let Some(&(_, Val::Const(index))) = probe.state.iter().rev().find(|(k, _)| *k == lazy.t8) else {
@@ -297,6 +306,9 @@ struct Ctx<'a> {
     resolver: Option<u64>,
     /// Pointer width in bytes.
     word: u32,
+    /// Whether a register is a value register rather than a condition flag: wider
+    /// than a byte, or a byte of a wider register (x86-64 `%al`).
+    value_reg: &'a dyn Fn(&Key) -> bool,
     /// Address bits an indirect jump does not use as address: the ARM/MIPS ISA
     /// mode bit, PowerPC's two alignment bits; none elsewhere.
     mode_bits: u64,
@@ -316,6 +328,8 @@ enum Val {
     /// Computed from known values only, but nothing the probe follows (a mode
     /// flag, a condition).
     Derived,
+    /// The caller's return address, as MIPS `$ra` holds it on entry.
+    ReturnAddress,
 }
 
 /// How an instruction passes control on, as far as [`step`] is concerned.
@@ -352,6 +366,19 @@ fn is_marker(prog: &ConsoleProgram, vma: u64) -> bool {
     prog.disassemble_at(vma).is_ok_and(|(_, mnemonic, _)| {
         let mnemonic = mnemonic.to_ascii_lowercase();
         mnemonic.starts_with("endbr") || mnemonic == "bti" || mnemonic == "nop"
+    })
+}
+
+/// See [`Ctx::value_reg`]. A condition flag is a register byte no wider register
+/// of the processor spec contains.
+fn is_value_register(prog: &ConsoleProgram, key: &Key) -> bool {
+    if key.2 > 1 {
+        return true;
+    }
+    let Some(space) = prog.arch().manage().get_space_by_name(&key.0) else { return false };
+    [2u64, 4, 8].iter().any(|&width| {
+        let base = key.1 & !(width - 1);
+        !prog.arch().translate().get_exact_register_name(space, base, width as i32).is_empty()
     })
 }
 
@@ -416,13 +443,13 @@ fn overlaps((space, off, size): &Key, v: &RawPcodeVarnode) -> bool {
 /// other than the slot's address (an argument), or a value it computed. GNU
 /// stubs leave only the slot's address behind (A32 `ip`, AArch64 `x16`, MIPS
 /// `t8`), for the lazy resolver.
-fn passes_arguments(probe: &Probe, slot: u64) -> bool {
+fn passes_arguments(probe: &Probe, slot: u64, value_reg: &dyn Fn(&Key) -> bool) -> bool {
     probe.fresh.iter().any(|k| {
         match probe.state.iter().rev().find(|(held, _)| held == k).map(|&(_, val)| val) {
             // A byte register set to a number is an argument too (x86-64 `%al`,
             // the vector count of a variadic call); a computed byte is a flag.
             Some(Val::Const(c) | Val::Loaded(c)) => c != slot,
-            Some(Val::Derived) => k.2 > 1,
+            Some(Val::Derived) => value_reg(k),
             _ => false,
         }
     })
@@ -449,7 +476,7 @@ fn write(state: &mut Vec<(Key, Val)>, out: &RawPcodeVarnode, val: Option<Val>) {
 /// gives [`Val::Resolver`], and an indirect call to that is [`Flow::Lazy`].
 fn step(probe: &mut Probe, ops: &[RawPcodeOp], ctx: &Ctx) -> Option<Flow> {
     let Probe { state, dirty, fresh, wrote } = probe;
-    let Ctx { slots, resolver, word, mode_bits, memory } = *ctx;
+    let Ctx { slots, resolver, word, value_reg, mode_bits, memory } = *ctx;
     // A user operation with no result does something the probe cannot see (a
     // cache flush); only the jump instruction's own ISA-mode switch may.
     let mut side_effect = false;
@@ -480,7 +507,7 @@ fn step(probe: &mut Probe, ops: &[RawPcodeOp], ctx: &Ctx) -> Option<Flow> {
                 return match input(0)? {
                     Val::Slot(slot) => Some(Flow::Slot(slot)),
                     Val::Const(target) => Some(Flow::Jump(target)),
-                    Val::Loaded(_) | Val::Resolver | Val::Derived => None,
+                    Val::Loaded(_) | Val::Resolver | Val::Derived | Val::ReturnAddress => None,
                 };
             }
             "CALLIND" if input(0) == Some(Val::Resolver) => return Some(Flow::Lazy),
@@ -513,6 +540,9 @@ fn step(probe: &mut Probe, ops: &[RawPcodeOp], ctx: &Ctx) -> Option<Flow> {
             "SUBPIECE" if pointer(0) && op.output.as_ref().is_some_and(|out| out.size >= word) => {
                 input(0).filter(|_| num(1) == Some((0, false)))
             }
+            // `move` is `or rd, rs, zero` (or `addu`): the value itself.
+            "INT_OR" | "INT_ADD" | "INT_XOR" if num(1) == Some((0, false)) => input(0),
+            "INT_OR" | "INT_ADD" | "INT_XOR" if num(0) == Some((0, false)) => input(1),
             "INT_ADD" => binary(&|a, b| a.wrapping_add(b)),
             "INT_SUB" => binary(&|a, b| a.wrapping_sub(b)),
             "INT_AND" => binary(&|a, b| a & b),
@@ -536,7 +566,7 @@ fn step(probe: &mut Probe, ops: &[RawPcodeOp], ctx: &Ctx) -> Option<Flow> {
         if let Some(out) = &op.output {
             // A one-byte register is a condition flag, which carries no argument.
             dirty.retain(|k| !overlaps(k, out));
-            if val.is_none() && out.space == "register" && out.size > 1 {
+            if val.is_none() && out.space == "register" && value_reg(&key(out)) {
                 dirty.push(key(out));
             }
             if out.space == "register" {
@@ -644,12 +674,13 @@ mod tests {
     fn run(insns: &[Vec<RawPcodeOp>], slots: &[u64], memory: &dyn Fn(u64, u32) -> Option<u64>) -> (Option<Flow>, bool) {
         let slots: HashSet<u64> = slots.iter().copied().collect();
         let mut probe = Probe::default();
-        let ctx = Ctx { slots: &slots, resolver: Some(0x9000), word: 4, mode_bits: 1, memory };
+        let value_reg = |k: &Key| k.2 > 1;
+        let ctx = Ctx { slots: &slots, resolver: Some(0x9000), word: 4, value_reg: &value_reg, mode_bits: 1, memory };
         for insn in insns {
             match step(&mut probe, insn, &ctx) {
                 Some(Flow::Next) => continue,
                 Some(Flow::Slot(slot)) => {
-                    let dirty = !probe.dirty.is_empty() || passes_arguments(&probe, slot);
+                    let dirty = !probe.dirty.is_empty() || passes_arguments(&probe, slot, &value_reg);
                     return (Some(Flow::Slot(slot)), dirty);
                 }
                 other => return (other, !probe.dirty.is_empty()),

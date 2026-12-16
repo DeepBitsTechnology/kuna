@@ -463,8 +463,10 @@ fn sectioned_images_and_wrappers_keep_their_kinds() {
     // `mov al, 1` (a variadic call's vector count), a cache flush or fence, and `and rax, -3` before the
     // jump make a wrapper too; a bare `jmp [ext@GOT]` at h is a stub whose slot
     // row is named by its relocation, not by h.
-    let cases: [(usize, &[u8], &str); 5] = [
+    let cases: [(usize, &[u8], &str); 6] = [
         (0x1134, &[0xb0, 0x01, 0x90], "normal"),
+        // `mov al, sil`: the caller's value as the vector count.
+        (0x1134, &[0x40, 0x88, 0xf0], "normal"),
         // `clflush (%rax)` and `mfence` do work the p-code cannot show.
         (0x1134, &[0x0f, 0xae, 0x38], "normal"),
         (0x1134, &[0x0f, 0xae, 0xf0], "normal"),
@@ -482,4 +484,25 @@ fn sectioned_images_and_wrappers_keep_their_kinds() {
             assert_eq!(rows[&0x3fb8]["kind"], "import");
         }
     }
+}
+
+/// A MIPS lazy stub hands the resolver its caller's `$ra` in `$t7`; one that
+/// moves anything else there, or nothing, is not the linker's stub.
+#[test]
+fn a_mips_lazy_stub_must_pass_the_return_address() {
+    let copy = sectionless("mipsstubs_noreturn_el.so", "lazy");
+    let clean = graph_rows(copy.to_str().unwrap());
+    let _ = std::fs::remove_file(&copy);
+    assert_eq!(clean[&0x550]["kind"], "thunk");
+    assert_eq!(clean[&0x560]["kind"], "thunk");
+    // memcpy's `move t7, ra` becomes `move t7, a0`; puts' becomes a `nop`.
+    let copy = sectionless_patched(
+        "mipsstubs_noreturn_el.so",
+        "lazy-patched",
+        &[(0x554, &[0x25, 0x78, 0x80, 0x00]), (0x564, &[0, 0, 0, 0])],
+    );
+    let rows = graph_rows(copy.to_str().unwrap());
+    let _ = std::fs::remove_file(&copy);
+    assert_eq!(rows[&0x550]["kind"], "normal", "{}", rows[&0x550]);
+    assert_eq!(rows[&0x560]["kind"], "normal", "{}", rows[&0x560]);
 }

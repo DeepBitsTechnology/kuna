@@ -339,6 +339,13 @@ pub fn import_slots(bytes: &[u8]) -> ImportSlots {
         (true, true) => info & 0xffff_ffff,
         (true, false) => info >> 32,
     };
+    let kind_of = |info: u64| match (img.is64, mips) {
+        (false, _) => (info & 0xff) as u32,
+        (true, true) if img.le => (info >> 56) as u32,
+        (true, true) => (info & 0xff) as u32,
+        (true, false) => info as u32,
+    };
+    let arch = object::File::parse(bytes).map(|f| f.architecture()).ok();
     let jmprel = match get(DT_PLTREL) {
         Some(DT_RELA) => Some(true),
         Some(DT_REL) => Some(false),
@@ -357,9 +364,14 @@ pub fn import_slots(bytes: &[u8]) -> ImportSlots {
     }
     for (base, size, rela) in [(get(DT_RELA), get(DT_RELASZ), true), (get(DT_REL), get(DT_RELSZ), false)] {
         let (Some(base), Some(size)) = (base, size) else { continue };
-        visit_reloc_table(&img, base, size, rela, &mut |_, slot, info, _| {
+        visit_reloc_table(&img, base, size, rela, &mut |_, slot, info, addend| {
             let index = sym_of(info);
-            if index != 0 && imported_function(index) {
+            // Outside the PLT table, only a relocation storing the symbol's own
+            // address (`GLOB_DAT`-like, no addend, explicit or in the slot) makes
+            // an import slot; `ext + 8` is not `ext`.
+            let pointer = arch.is_some_and(|a| super::elf_plt::undefined::pointer_relocation(a, kind_of(info)));
+            let implicit = if rela { 0 } else { img.off_of(slot).and_then(|off| img.wordat(off)).unwrap_or(0) };
+            if index != 0 && pointer && addend == 0 && implicit == 0 && imported_function(index) {
                 out.slots.insert(slot);
                 if let Some(name) = name_of(index) {
                     out.names.entry(slot).or_insert(name);
