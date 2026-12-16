@@ -60,6 +60,8 @@ pub struct Classifier {
     entries: BTreeSet<u64>,
     /// ELF import slots (relocated GOT/JMPREL slots), read from `PT_DYNAMIC`.
     slots: HashSet<u64>,
+    /// The symbol name each slot is bound to.
+    slot_names: std::collections::HashMap<u64, String>,
     /// Registers a stub may address its slot through, with their value at the
     /// stub: MIPS `$gp`, i386 `%ebx`.
     seeds: Vec<(Key, Val)>,
@@ -109,6 +111,7 @@ impl Classifier {
         let mut stub_ranges = Vec::new();
         let mut imports = BTreeSet::new();
         let (mut slots, mut seeds, mut lazy, mut word) = (HashSet::new(), Vec::new(), None, 8);
+        let mut slot_names = std::collections::HashMap::new();
         if let Some(f) = file {
             collect_stub_ranges(f, &mut stub_ranges);
             collect_imports(f, &mut imports);
@@ -120,15 +123,25 @@ impl Classifier {
                     Some(Lazy { t8: register_key(prog, "t8")?, got, local, gotsym, word })
                 });
                 slots = linkage.slots;
+                slot_names = linkage
+                    .names
+                    .into_iter()
+                    .map(|(slot, name)| (slot, String::from_utf8_lossy(&name).into_owned()))
+                    .collect();
                 word = if f.is_64() { 8 } else { 4 };
             }
         }
-        Classifier { arm, stub_ranges, imports, entries, slots, seeds, lazy, word }
+        Classifier { arm, stub_ranges, imports, entries, slots, slot_names, seeds, lazy, word }
     }
 
     /// Whether `vma` is a relocated import slot of an image without section headers.
     pub fn is_import_slot(&self, vma: u64) -> bool {
         self.slots.contains(&vma)
+    }
+
+    /// The symbol the relocation of import slot `vma` names.
+    pub fn import_slot_name(&self, vma: u64) -> Option<&str> {
+        self.slot_names.get(&vma).map(String::as_str)
     }
 
     /// The import slot the ELF entry at `vma` jumps through, when its whole
@@ -170,6 +183,9 @@ impl Classifier {
                 // in `$t7`, so that copy does not make the stub do work.
                 Flow::Lazy => {
                     let lazy = self.lazy.as_ref()?;
+                    if probe.wrote.iter().any(|k| is_parameter(prog, k)) {
+                        return None;
+                    }
                     let Some(&(_, Val::Const(index))) = probe.state.iter().rev().find(|(k, _)| *k == lazy.t8) else {
                         return None;
                     };
@@ -350,11 +366,12 @@ fn mask(value: u64, size: u32) -> u64 {
 
 /// The value `v` holds: a constant, an import slot named as a memory operand,
 /// or what an earlier op of the stub wrote there.
-fn read(state: &[(Key, Val)], v: &RawPcodeVarnode, slots: &HashSet<u64>) -> Option<Val> {
+fn read(state: &[(Key, Val)], v: &RawPcodeVarnode, slots: &HashSet<u64>, word: u32) -> Option<Val> {
     match v.space.as_str() {
         "const" => Some(Val::Const(v.offset)),
         "register" | "unique" => state.iter().rev().find(|(k, _)| *k == key(v)).map(|&(_, val)| val),
-        _ => slots.contains(&v.offset).then_some(Val::Slot(v.offset)),
+        // A whole pointer read straight from the slot (`jmp [slot]`); part of one is not it.
+        _ => (v.size == word && slots.contains(&v.offset)).then_some(Val::Slot(v.offset)),
     }
 }
 
@@ -406,7 +423,7 @@ fn step(probe: &mut Probe, ops: &[RawPcodeOp], ctx: &Ctx) -> Option<Flow> {
         for v in op.inputs.iter().filter(|v| v.space == "register") {
             fresh.retain(|k| !overlaps(k, v));
         }
-        let input = |i: usize| op.inputs.get(i).and_then(|v| read(state, v, slots));
+        let input = |i: usize| op.inputs.get(i).and_then(|v| read(state, v, slots, word));
         // A number, and whether it came out of memory.
         let num = |i: usize| match input(i) {
             Some(Val::Const(c)) => Some((c, false)),
@@ -434,6 +451,10 @@ fn step(probe: &mut Probe, ops: &[RawPcodeOp], ctx: &Ctx) -> Option<Flow> {
             }
             "CALLIND" if input(0) == Some(Val::Resolver) => return Some(Flow::Lazy),
             "BRANCH" | "CBRANCH" | "CALL" | "CALLIND" | "RETURN" | "STORE" => return None,
+            // A direct memory write is a store too.
+            _ if op.output.as_ref().is_some_and(|out| !matches!(out.space.as_str(), "register" | "unique")) => {
+                return None;
+            }
             "COPY" => input(0),
             "LOAD" => match num(1) {
                 // Only a whole pointer is the import's address.
@@ -443,7 +464,7 @@ fn step(probe: &mut Probe, ops: &[RawPcodeOp], ctx: &Ctx) -> Option<Flow> {
                 None => None,
             },
             // An authentication or mode-bit clear hands back the pointer it was given.
-            "CALLOTHER" => op.inputs.iter().skip(1).find_map(|v| match read(state, v, slots) {
+            "CALLOTHER" => op.inputs.iter().skip(1).find_map(|v| match read(state, v, slots, word) {
                 Some(Val::Slot(s)) => Some(Val::Slot(s)),
                 _ => None,
             }),
@@ -472,7 +493,7 @@ fn step(probe: &mut Probe, ops: &[RawPcodeOp], ctx: &Ctx) -> Option<Flow> {
             }
             _ => None,
         };
-        let known = op.inputs.iter().all(|v| read(state, v, slots).is_some());
+        let known = op.inputs.iter().all(|v| read(state, v, slots, word).is_some());
         let val = val.or(known.then_some(Val::Derived));
         if let Some(out) = &op.output {
             // A one-byte register is a condition flag, which carries no argument.
@@ -671,6 +692,20 @@ mod tests {
             op("BRANCHIND", None, vec![vn("register", 0x0, 2)]),
         ]];
         assert_eq!(run(&truncated, &[0x100], &no_memory).0, None);
+    }
+
+    /// A memory operand counts like a load: only a whole pointer read from the
+    /// slot is the import, and writing memory directly is a store.
+    #[test]
+    fn direct_memory_operands_follow_the_load_and_store_rules() {
+        let jump = |size: u32| vec![vec![
+            op("COPY", Some(reg(0x0)), vec![vn("ram", 0x100, size)]),
+            op("BRANCHIND", None, vec![reg(0x0)]),
+        ]];
+        assert_eq!(run(&jump(4), &[0x100], &no_memory).0, Some(Flow::Slot(0x100)));
+        assert_eq!(run(&jump(2), &[0x100], &no_memory).0, None);
+        let store = vec![vec![op("COPY", Some(vn("ram", 0x200, 1)), vec![c(1)])], jump(4).remove(0)];
+        assert_eq!(run(&store, &[0x100], &no_memory).0, None);
     }
 
     /// A MIPS16 entry takes its slot's address from a literal pool. The word read

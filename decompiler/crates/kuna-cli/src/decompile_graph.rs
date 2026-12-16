@@ -275,7 +275,10 @@ fn export(args: &Args, label: &str) -> Result<String, String> {
         let Some(space) = entries[index].addr.get_space() else { continue };
         if known_entries.insert(slot) {
             let source = entries[index].clone();
+            // The relocation names the import even when the stub has no name.
+            let name = classifier.import_slot_name(slot).map_or(source.name.clone(), str::to_string);
             entries.push(FunctionEntry {
+                name,
                 addr: kuna_base::address::Address::new(std::rc::Rc::clone(space), slot),
                 size: 0,
                 object_location: None,

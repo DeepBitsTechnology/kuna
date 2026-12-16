@@ -353,6 +353,7 @@ fn import_slots_cover_relocated_and_mips_global_got_slots() {
     assert_eq!(mips.mips_got, Some((0x105f0, 4, 7, 4)));
     // memcpy is symbol 15: 0x105f0 + (4 + 15 - 7) * 4.
     assert!(mips.slots.contains(&0x10620));
+    assert_eq!(mips.names.get(&0x10620).map(Vec::as_slice), Some(&b"memcpy"[..]));
     // The first global entry is symbol GOTSYM (7, fputs); the local entries
     // before it are not imports.
     assert!(mips.slots.contains(&(0x105f0 + 4 * 4)));
@@ -361,4 +362,5 @@ fn import_slots_cover_relocated_and_mips_global_got_slots() {
     let ppc = import_slots(&fixture("gotslot_ppc_gcc_smallpic.so"));
     assert_eq!(ppc.ppc_got, Some(0x1ff4));
     assert!(ppc.slots.contains(&0x2000));
+    assert_eq!(ppc.names.get(&0x2000).map(Vec::as_slice), Some(&b"shared_step"[..]));
 }

@@ -282,6 +282,8 @@ pub struct ImportSlots {
     /// Every symbol-bearing `DT_JMPREL`/`DT_RELA`/`DT_REL` slot plus, on MIPS, the
     /// global GOT entries of undefined symbols.
     pub slots: std::collections::HashSet<u64>,
+    /// The symbol each slot is bound to (`@VERSION` stripped), where it has a name.
+    pub names: HashMap<u64, Vec<u8>>,
     /// `DT_PLTGOT`: the GOT base a register-relative stub (i386 `%ebx`, MIPS
     /// `$gp`) reads through.
     pub pltgot: Option<u64>,
@@ -306,7 +308,7 @@ pub fn import_slots(bytes: &[u8]) -> ImportSlots {
     let Some(img) = Image::parse(bytes) else { return out };
     let Some(tags) = dynamic_tags(&img) else { return out };
     let get = |t: u64| tags.iter().rev().find(|&&(tag, _)| tag == t).map(|&(_, v)| v);
-    let (Some(symtab), Some(_)) = (get(DT_SYMTAB), get(DT_STRTAB)) else { return out };
+    let (Some(symtab), Some(strtab)) = (get(DT_SYMTAB), get(DT_STRTAB)) else { return out };
     out.pltgot = get(DT_PLTGOT);
     let machine = img.u16at(18);
     let mips = matches!(machine, Some(object::elf::EM_MIPS | object::elf::EM_MIPS_RS3_LE));
@@ -320,6 +322,11 @@ pub fn import_slots(bytes: &[u8]) -> ImportSlots {
     let symbol = |index: u64| {
         let off = index.checked_mul(syment).and_then(|d| symtab.checked_add(d)).and_then(|v| img.off_of(v))?;
         Some((img.bytes.get(off.checked_add(info_at)?).copied()?, img.u16at(off.checked_add(shndx_at)?)?))
+    };
+    let name_of = |index: u64| {
+        let off = index.checked_mul(syment).and_then(|d| symtab.checked_add(d)).and_then(|v| img.off_of(v))?;
+        let name = strtab.checked_add(u64::from(img.u32at(off)?)).and_then(|v| img.cstr_at(v))?;
+        (!name.is_empty()).then(|| super::elf_plt::strip_version(name))
     };
     let imported_function = |index: u64| {
         symbol(index).is_some_and(|(info, shndx)| {
@@ -339,8 +346,12 @@ pub fn import_slots(bytes: &[u8]) -> ImportSlots {
     };
     if let (Some(rela), Some(base), Some(size)) = (jmprel, get(DT_JMPREL), get(DT_PLTRELSZ)) {
         visit_reloc_table(&img, base, size, rela, &mut |_, slot, info, _| {
-            if sym_of(info) != 0 {
+            let index = sym_of(info);
+            if index != 0 {
                 out.slots.insert(slot);
+                if let Some(name) = name_of(index) {
+                    out.names.entry(slot).or_insert(name);
+                }
             }
         });
     }
@@ -350,6 +361,9 @@ pub fn import_slots(bytes: &[u8]) -> ImportSlots {
             let index = sym_of(info);
             if index != 0 && imported_function(index) {
                 out.slots.insert(slot);
+                if let Some(name) = name_of(index) {
+                    out.names.entry(slot).or_insert(name);
+                }
             }
         });
     }
@@ -372,6 +386,9 @@ pub fn import_slots(bytes: &[u8]) -> ImportSlots {
             .and_then(|delta| got.checked_add(delta));
         if let Some(slot) = slot.filter(|_| imported_function(index)) {
             out.slots.insert(slot);
+            if let Some(name) = name_of(index) {
+                out.names.entry(slot).or_insert(name);
+            }
         }
     }
     out
