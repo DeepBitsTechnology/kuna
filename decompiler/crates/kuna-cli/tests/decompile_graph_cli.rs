@@ -575,11 +575,14 @@ fn sectionless_plt_after_a_thumb_entry_point_stays_a32() {
     assert_eq!(by_address[&0x150]["kind"], "thunk", "{}", by_address[&0x150]);
     assert_eq!(by_address[&0x150]["forwardsTo"].as_u64(), Some(0x200c));
 
-    // The PLT resolver before the entries (the lazy slots' initial value) is A32 too.
-    let copy = sectionless("arm_thumb_entry_then_plt_le32.so", "thumb-plt0");
-    let document = graph(&[copy.to_str().unwrap(), "--define-function", "0x13c=plt0", "--addr", "0x13c"]);
-    let _ = std::fs::remove_file(&copy);
-    let plt0 = rows(&document, "functions").into_iter().find(|r| r["address"] == 0x13c).expect("plt0 row");
-    let assembly = plt0["assembly"].as_str().unwrap_or_default();
-    assert!(assembly.lines().next().is_some_and(|l| l.contains("str lr,[sp,#-0x4]!")), "{assembly}");
+    // The PLT resolver before the entries (the lazy slots' initial value) is A32
+    // too, whatever the entries' layout (`--long-plt`).
+    for name in ["arm_thumb_entry_then_plt_le32.so", "arm_thumb_entry_then_longplt_le32.so"] {
+        let copy = sectionless(name, "thumb-plt0");
+        let document = graph(&[copy.to_str().unwrap(), "--define-function", "0x13c=plt0", "--addr", "0x13c"]);
+        let _ = std::fs::remove_file(&copy);
+        let plt0 = rows(&document, "functions").into_iter().find(|r| r["address"] == 0x13c).expect("plt0 row");
+        let assembly = plt0["assembly"].as_str().unwrap_or_default();
+        assert!(assembly.lines().next().is_some_and(|l| l.contains("str lr,[sp,#-0x4]!")), "{name}: {assembly}");
+    }
 }

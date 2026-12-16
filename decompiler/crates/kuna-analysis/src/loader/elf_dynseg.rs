@@ -293,17 +293,13 @@ pub(crate) fn isa_entries(file: &object::File) -> Vec<(u64, Option<u64>, bool)> 
         // The PLT entries the segment scan decoded state their mode (bit 0), so an
         // unsized Thumb paint before an A32 PLT (an odd entry point) stops there.
         if arm {
-            let img = Image::parse(bytes);
             for stub in super::elf_plt::resolve_plt_imports(file, bytes) {
                 modes.entry(stub.addr & !1).or_insert((None, stub.addr & 1 != 0));
-                // A lazy slot starts out holding the PLT resolver (PLT0), A32 too.
-                let resolver = stub.slot.zip(img.as_ref()).and_then(|(slot, img)| img.wordat(img.off_of(slot)?));
-                let in_code = |vma: u64| exec_segments(bytes).iter().any(|&(base, data)| {
-                    vma.checked_sub(base).is_some_and(|d| d < data.len() as u64)
-                });
-                if let Some(resolver) = resolver.filter(|&v| v != 0 && in_code(v)) {
-                    modes.entry(resolver & !1).or_insert((None, resolver & 1 != 0));
-                }
+            }
+            // A lazy `DT_JMPREL` slot starts out holding the PLT resolver (PLT0),
+            // which comes before every entry, whatever their layout (`--long-plt`).
+            for resolver in plt_resolvers(bytes) {
+                modes.entry(resolver & !1).or_insert((None, resolver & 1 != 0));
             }
         }
     }
@@ -313,6 +309,29 @@ pub(crate) fn isa_entries(file: &object::File) -> Vec<(u64, Option<u64>, bool)> 
         return Vec::new();
     }
     modes.into_iter().map(|(addr, (end, alternate))| (addr, end, alternate)).collect()
+}
+
+/// The executable addresses the `DT_JMPREL` slots hold in the file: on a lazily
+/// bound image, the PLT resolver each slot starts out pointing at.
+fn plt_resolvers(bytes: &[u8]) -> std::collections::BTreeSet<u64> {
+    let mut out = std::collections::BTreeSet::new();
+    let Some(img) = Image::parse(bytes) else { return out };
+    let Some(tags) = dynamic_tags(&img) else { return out };
+    let get = |t: u64| tags.iter().rev().find(|&&(tag, _)| tag == t).map(|&(_, v)| v);
+    let rela = match get(DT_PLTREL) {
+        Some(DT_RELA) => true,
+        Some(DT_REL) => false,
+        _ => return out,
+    };
+    let (Some(base), Some(size)) = (get(DT_JMPREL), get(DT_PLTRELSZ)) else { return out };
+    let code = exec_segments(bytes);
+    visit_reloc_table(&img, base, size, rela, &mut |_, slot, _, _| {
+        let Some(value) = img.off_of(slot).and_then(|off| img.wordat(off)) else { return };
+        if value != 0 && code.iter().any(|&(at, data)| value.checked_sub(at).is_some_and(|d| d < data.len() as u64)) {
+            out.insert(value);
+        }
+    });
+    out
 }
 
 /// The import linkage a stub can be recognized by, read from `PT_DYNAMIC` alone.
