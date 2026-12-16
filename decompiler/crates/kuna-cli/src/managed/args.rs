@@ -92,6 +92,7 @@ const NATIVE_ONLY: &[&str] = &[
     "--assert-strict",
     "--kassert",
     "--raw",
+    "--raw-mnemonics",
     "--regions",
     "--coverage",
     "--sleighpath",

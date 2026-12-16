@@ -1079,6 +1079,8 @@ mod call_argument_extensions;
 
 #[path = "calleereginputs_custom.rs"]
 mod calleereginputs_custom;
+#[path = "raw_mnemonics.rs"]
+mod raw_mnemonics;
 
 #[path = "rust_store_value.rs"]
 mod rust_store_value;

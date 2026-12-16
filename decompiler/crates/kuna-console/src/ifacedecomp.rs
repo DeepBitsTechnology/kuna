@@ -2672,8 +2672,16 @@ decomp_command!(
 
 decomp_command!(
     /// C++ `IfcPrintRaw`: `print raw` — dump the function's raw p-code.
+    /// `print raw mnemonics` spells each operator as its p-code mnemonic
+    /// (`print_raw_mnemonics`), which tells signed from unsigned ops apart.
     IfcPrintRaw,
-    fn execute(&self, status: &mut IfaceStatus, _s: &mut CommandStream) -> IfaceResult<()> {
+    fn execute(&self, status: &mut IfaceStatus, s: &mut CommandStream) -> IfaceResult<()> {
+        s.skip_ws();
+        let mnemonics = match s.read_token().as_str() {
+            "" => false,
+            "mnemonics" => true,
+            other => return Err(IfaceError::execution(format!("print raw: unknown argument {other}"))),
+        };
         // C++: dcp->fd->printRaw(*status->fileoptr).  Render the SSA listing
         // against the real Architecture (register-name resolution + default
         // size) and write it to the bulk stream, mirroring `print C`.
@@ -2689,7 +2697,11 @@ decomp_command!(
                     .conf
                     .as_ref()
                     .ok_or_else(|| IfaceError::execution("No load image present"))?;
-                kuna_decomp::funcdata_printraw::print_raw(prog.arch(), &fd)
+                if mnemonics {
+                    kuna_decomp::funcdata_printraw::print_raw_mnemonics(prog.arch(), &fd)
+                } else {
+                    kuna_decomp::funcdata_printraw::print_raw(prog.arch(), &fd)
+                }
             };
             dcp.fd = Some(fd);
             res.map_err(IfaceError::execution)?

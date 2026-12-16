@@ -38,6 +38,8 @@ pub struct DecompileArgs {
     pub by_address: bool,
     pub bfd_target: Option<String>,
     pub raw: bool,
+    /// `--raw-mnemonics`: the `--raw` listing with p-code mnemonics for operators.
+    pub raw_mnemonics: bool,
     pub regions: bool,
     pub options: Vec<(String, String)>,
     /// Run the first by-name attempt with `fast_funcdisc off` after every other
@@ -995,6 +997,7 @@ pub fn main(argv: &[String]) -> Result<i32, String> {
     let mut apply_rust_signatures: Option<String> = None;
     let mut bfd_target: Option<String> = None;
     let mut raw = false;
+    let mut raw_mnemonics = false;
     let mut regions = false;
     let mut options: Vec<(String, String)> = Vec::new();
     // The `--option` / `--language` tokens in argv order, replayed verbatim into
@@ -1056,6 +1059,10 @@ pub fn main(argv: &[String]) -> Result<i32, String> {
                 forwarded.push(a.into());
             }
             "--raw" => raw = true,
+            "--raw-mnemonics" => {
+                raw = true;
+                raw_mnemonics = true;
+            }
             "--raw-image" => raw_image = true,
             "--base" => base = Some(parse_cli_address(&take_value(argv, &mut i, "--base")?)?),
             "--regions" => regions = true,
@@ -1280,6 +1287,7 @@ pub fn main(argv: &[String]) -> Result<i32, String> {
         by_address: addr,
         bfd_target,
         raw,
+        raw_mnemonics,
         regions,
         options,
         defer_fast_funcdisc,
@@ -1300,7 +1308,7 @@ pub fn main(argv: &[String]) -> Result<i32, String> {
 
 fn usage() {
     eprintln!(
-        "usage: kuna decompile <binary> <name|0xaddr|--rva OFFSET> [--addr] [--json] [--raw] [--regions] \\\n\
+        "usage: kuna decompile <binary> <name|0xaddr|--rva OFFSET> [--addr] [--json] [--raw] [--raw-mnemonics] [--regions] \\\n\
          \x20                     [--no-vars] [--omit aliases,ranges,line_mappings,variables,types] [--tokens] \\\n\
          \x20                     [--language auto|c|rust|go] [--mode auto|reliable|aggressive|fast] \\\n\
          \x20                     [--option N V].. [--deobfuscate auto|off|TECHNIQUE,..] \\\n\
@@ -1654,6 +1662,7 @@ mod tests {
             by_address: false,
             bfd_target: None,
             raw: false,
+            raw_mnemonics: false,
             regions: false,
             options: Vec::new(),
             defer_fast_funcdisc: false,
@@ -2398,6 +2407,7 @@ Execution error: Syntax error
             &super::DecompileArgs {
                 by_address: true,
                 raw: true,
+                raw_mnemonics: false,
                 raw_image: true,
                 base: Some(0x4000),
                 bfd_target: Some("x86:LE:64:default".into()),

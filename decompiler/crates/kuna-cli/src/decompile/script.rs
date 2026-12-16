@@ -55,7 +55,7 @@ pub(super) fn build_script_for_input(
     regions_path: Option<&Path>,
 ) -> String {
     let DecompileArgs {
-        target, bfd_target, raw_image, base, raw, options, kasserts, func_decls, assertions, ..
+        target, bfd_target, raw_image, base, raw, raw_mnemonics, options, kasserts, func_decls, assertions, ..
     } = args;
     let target = target.as_str();
     let bfd_target = bfd_target.as_deref();
@@ -186,7 +186,9 @@ pub(super) fn build_script_for_input(
     let out_display = out_path.display().to_string();
     lines.push(format!("openfile write {}", console_path(&out_display)));
     lines.push("print C".into());
-    if *raw {
+    if *raw_mnemonics {
+        lines.push("print raw mnemonics".into());
+    } else if *raw {
         lines.push("print raw".into());
     }
     lines.push("closefile".into());

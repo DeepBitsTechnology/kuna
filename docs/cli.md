@@ -289,6 +289,14 @@ and five minutes at most, with up to 3.7 GiB resident. `--max-fn-memory` does
 stop it, and in a `--jobs` run so does the pool's stall watchdog (four times
 `--max-fn-seconds`), which leaves that function an `error` record to decompile
 on its own. `--deobfuscate off` skips it.
+`--raw` appends the decompiler's p-code after its passes in upstream's
+`print raw` form. `--raw-mnemonics` (which implies `--raw`) prints the same
+listing with every operator upstream draws as a symbol or a sized function name
+spelled as its p-code mnemonic: `EAX(..) = INT_SLESS(EDI(i),#0x5:4)` where
+`--raw` has `EDI(i) < #0x5:4`, which is also INT_LESS's spelling (likewise `/`,
+`%`, `+`, `-`, `==`, `ZEXT14(..)`, ...). Loads, stores, branches, calls,
+MULTIEQUAL, INDIRECT, PTRADD, PTRSUB and CAST keep their form, which is already
+unambiguous. Both are refused with `--json`.
 For an AArch64 target (any compiler spec with `<prefersplit>`), a single-function
 decompile also bootstraps its direct callees' recovered parameter types — at most
 32, no recursion, types only — so a split-register argument takes the callee's

@@ -33,6 +33,20 @@ use crate::varnode::varnode_flags;
 /// If basic blocks have been generated (the post-`decompile` state the console
 /// drives), defer to the block-graph walk; otherwise dump the raw op tree.
 pub fn print_raw(arch: &Architecture, fd: &Funcdata) -> Result<String, String> {
+    print_raw_with(arch, fd, false)
+}
+
+/// [`print_raw`] with every operator upstream draws as a symbol or a sized
+/// function name (`<`, `/`, `+`, `ZEXT14(..)`) spelled as its p-code mnemonic
+/// instead (`INT_SLESS`, `INT_SDIV`, `FLOAT_ADD`, `INT_ZEXT(..)`): upstream's
+/// spelling is one symbol for the signed and unsigned (and the float) form of
+/// an operation, so a reader of the listing cannot tell them apart. The
+/// listing is otherwise unchanged. `kuna decompile --raw-mnemonics`.
+pub fn print_raw_mnemonics(arch: &Architecture, fd: &Funcdata) -> Result<String, String> {
+    print_raw_with(arch, fd, true)
+}
+
+fn print_raw_with(arch: &Architecture, fd: &Funcdata, mnemonics: bool) -> Result<String, String> {
     let mut s = String::new();
     if fd.bblocks_get_size() == 0 {
         let ops: Vec<OpId> = fd.obank().iter_all().map(|(_, id)| id).collect();
@@ -43,19 +57,19 @@ pub fn print_raw(arch: &Architecture, fd: &Funcdata) -> Result<String, String> {
         for op in ops {
             render_seqnum(&mut s, fd, op)?;
             s.push_str(":\t");
-            render_op(&mut s, arch, fd, op)?;
+            render_op(&mut s, arch, fd, op, mnemonics)?;
             s.push('\n');
         }
         return Ok(s);
     }
-    print_block_graph_raw(&mut s, arch, fd)?;
+    print_block_graph_raw(&mut s, arch, fd, mnemonics)?;
     Ok(s)
 }
 
 /// C++ `BlockGraph::printRaw(ostream &s)` (`block.cc:1301`) over the top-level
 /// `bblocks` list: `printHeader`, then each block's `printRaw`, with the
 /// `printRawImpliedGoto` fall-through marker between consecutive blocks.
-fn print_block_graph_raw(s: &mut String, arch: &Architecture, fd: &Funcdata) -> Result<(), String> {
+fn print_block_graph_raw(s: &mut String, arch: &Architecture, fd: &Funcdata, mnemonics: bool) -> Result<(), String> {
     // C++ printHeader for the BlockGraph: `dec << index` (+ optional range). The
     // graph node's index is 0 for the top-level component graph; the range is
     // invalid for a non-basic graph block, so just the index is printed.
@@ -69,11 +83,11 @@ fn print_block_graph_raw(s: &mut String, arch: &Architecture, fd: &Funcdata) -> 
         return Ok(());
     }
     let mut last_bl = fd.bblocks_get_block(0);
-    print_basic_block_raw(s, arch, fd, last_bl)?;
+    print_basic_block_raw(s, arch, fd, last_bl, mnemonics)?;
     for i in 1..n {
         let cur_bl = fd.bblocks_get_block(i);
         print_raw_implied_goto(s, fd, last_bl, cur_bl)?;
-        print_basic_block_raw(s, arch, fd, cur_bl)?;
+        print_basic_block_raw(s, arch, fd, cur_bl, mnemonics)?;
         last_bl = cur_bl;
     }
     Ok(())
@@ -85,6 +99,7 @@ fn print_basic_block_raw(
     arch: &Architecture,
     fd: &Funcdata,
     bl: BlockId,
+    mnemonics: bool,
 ) -> Result<(), String> {
     s.push_str("Basic Block ");
     print_flow_header(s, fd, bl);
@@ -92,7 +107,7 @@ fn print_basic_block_raw(
     for op in fd.bb_ops(bl) {
         render_seqnum(s, fd, op)?;
         s.push_str(":\t");
-        render_op(s, arch, fd, op)?;
+        render_op(s, arch, fd, op, mnemonics)?;
         s.push('\n');
     }
     Ok(())
@@ -376,7 +391,7 @@ fn callother_operator_name(
 /// dispatch.  The special op-codes (LOAD/STORE/branches/calls/RETURN/marker)
 /// match their `TypeOp*::printRaw` override; everything else falls to the
 /// generic Binary/Unary/Func shape keyed by the [`TypeOpClass`].
-fn render_op(s: &mut String, arch: &Architecture, fd: &Funcdata, op: OpId) -> Result<(), String> {
+fn render_op(s: &mut String, arch: &Architecture, fd: &Funcdata, op: OpId, mnemonics: bool) -> Result<(), String> {
     let opc = fd.obank().get(op).ok_or_else(|| "render_op: stale op".to_string())?.code();
     let num_input = fd.obank().get(op).ok_or_else(|| "render_op: stale op".to_string())?.num_input();
     let in_at = |i: int4| -> Option<VarnodeId> { fd.obank().get(op).and_then(|o| o.get_in(i)) };
@@ -511,6 +526,21 @@ fn render_op(s: &mut String, arch: &Architecture, fd: &Funcdata, op: OpId) -> Re
             render_varnode_opt(s, arch, fd, in_at(0))?;
             s.push_str(" s>> ");
             render_varnode_opt(s, arch, fd, in_at(1))?;
+        }
+        _ if mnemonics && type_op_info(opc).class != TypeOpClass::Base => {
+            // print_raw_mnemonics: `out = MNEMONIC(in0,in1,...)` for every
+            // operator upstream spells as a symbol (see that function).
+            render_varnode_opt(s, arch, fd, out)?;
+            s.push_str(" = ");
+            s.push_str(kuna_num::opcodes::get_opname(opc));
+            s.push('(');
+            for i in 0..num_input {
+                if i > 0 {
+                    s.push(',');
+                }
+                render_varnode_opt(s, arch, fd, in_at(i))?;
+            }
+            s.push(')');
         }
         _ => {
             // Generic Binary / Unary / Func shape (TypeOpBinary/Unary/Func).
