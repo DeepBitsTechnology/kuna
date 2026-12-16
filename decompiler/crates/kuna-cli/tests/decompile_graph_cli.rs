@@ -339,12 +339,12 @@ fn a_macho_entry_point_row_is_flagged() {
 /// A copy of fixture `name` with its section header table erased, as firmware
 /// ships many ELFs: everything kuna learns about it comes from the program
 /// headers and `PT_DYNAMIC`.
-fn sectionless(name: &str) -> PathBuf {
+fn sectionless(name: &str, test: &str) -> PathBuf {
     let mut bytes = std::fs::read(fixture(name)).expect("read fixture");
     let (shoff, shnum) = if bytes[4] == 2 { (0x28..0x30, 0x3a..0x40) } else { (0x20..0x24, 0x2e..0x34) };
     bytes[shoff].fill(0);
     bytes[shnum].fill(0);
-    let path = std::env::temp_dir().join(format!("kuna-sectionless-{}-{name}", std::process::id()));
+    let path = std::env::temp_dir().join(format!("kuna-sectionless-{}-{test}-{name}", std::process::id()));
     std::fs::write(&path, bytes).expect("write section-less copy");
     path
 }
@@ -367,6 +367,8 @@ fn sectionless_import_stubs_are_thunks_through_their_slots() {
         "fmt_arm",
         "boundschecked_thumb.so",
         "plt_import_aarch64",
+        "plt_import_x86_64",
+        "dynseg_plt_x86_64",
         "plt_import_aarch64_bti_pac",
         "plt_import_aarch64_lld_pauth",
         "plt_mips32",
@@ -374,7 +376,7 @@ fn sectionless_import_stubs_are_thunks_through_their_slots() {
         "mipsstubs_noreturn_eb.so",
     ] {
         let sectioned = graph_rows(&fixture(name));
-        let copy = sectionless(name);
+        let copy = sectionless(name, "stubs");
         let stripped = graph_rows(copy.to_str().unwrap());
         let _ = std::fs::remove_file(&copy);
         let mut stubs = 0;
@@ -388,7 +390,7 @@ fn sectionless_import_stubs_are_thunks_through_their_slots() {
             assert_eq!(twin["name"], row["name"], "{name} @ {address:#x}");
             let slot = twin["forwardsTo"].as_u64().unwrap_or_else(|| panic!("{name} @ {address:#x}: {twin}"));
             let target = stripped.get(&slot).unwrap_or_else(|| panic!("{name}: no row for slot {slot:#x}"));
-            assert!(matches!(target["kind"].as_str(), Some("import" | "data")), "{name}: {target}");
+            assert_eq!(target["kind"], "import", "{name}: {target}");
         }
         assert!(stubs > 0, "{name}: no stub survived in both documents");
     }
@@ -398,7 +400,7 @@ fn sectionless_import_stubs_are_thunks_through_their_slots() {
 /// entry of a Thumb function, in the inventory and in the graph alike.
 #[test]
 fn sectionless_exports_keep_their_names() {
-    let copy = sectionless("boundschecked_thumb.so");
+    let copy = sectionless("boundschecked_thumb.so", "exports");
     let path = copy.to_str().unwrap().to_string();
     let stripped = graph_rows(&path);
     let output = Command::new(env!("CARGO_BIN_EXE_kuna"))
@@ -414,5 +416,26 @@ fn sectionless_exports_keep_their_names() {
             inventory["functions"].as_array().unwrap().iter().any(|f| f["address"] == address && f["name"] == export),
             "{export} missing from the inventory"
         );
+    }
+}
+
+/// The probe only speaks for an image without section headers: a sectioned
+/// image's `-fno-plt` tail jump through a local function's GOT slot keeps its
+/// kind, and a stub-shaped function that first sets an argument is a wrapper.
+#[test]
+fn sectioned_images_and_wrappers_keep_their_kinds() {
+    let sectioned = graph_rows(&fixture("gottailcall_x86_64.so"));
+    for address in [0x1110u64, 0x1120] {
+        assert_eq!(sectioned[&address]["kind"], "normal", "{}", sectioned[&address]);
+    }
+    let copy = sectionless("gottailcall_x86_64.so", "wrappers");
+    let stripped = graph_rows(copy.to_str().unwrap());
+    let _ = std::fs::remove_file(&copy);
+    // fwd3/tick jump through GLOB_DAT slots of functions the image defines; g/h
+    // adjust an argument first. None of them is an import stub.
+    for address in [0x1100u64, 0x1110, 0x1120, 0x1130] {
+        if let Some(row) = stripped.get(&address) {
+            assert_eq!(row["kind"], "normal", "{row}");
+        }
     }
 }

@@ -251,10 +251,19 @@ fn export(args: &Args, label: &str) -> Result<String, String> {
     let mut stub_slots: BTreeMap<u64, u64> = BTreeMap::new();
     for index in 0..entries.len() {
         let veneer = entries[index].addr.get_offset();
-        if !executable.contains(&veneer) || graph.veneer_slot(veneer).is_some() {
+        if !executable.contains(&veneer) {
             continue;
         }
-        let Some(slot) = classifier.shape(&prog, &entries[index].name, veneer).1 else { continue };
+        let Some(slot) = classifier
+            .shape(&prog, &entries[index].name, veneer)
+            .1
+            .or_else(|| {
+                let thunk = function_kind(&prog, &classifier, &entries[index], true) == "thunk";
+                graph.veneer_slot(veneer).filter(|&slot| thunk && classifier.is_import_slot(slot))
+            })
+        else {
+            continue;
+        };
         stub_slots.insert(veneer, slot);
         let Some(space) = entries[index].addr.get_space() else { continue };
         if known_entries.insert(slot) {

@@ -2527,17 +2527,22 @@ funcsym stream:
   are: `decompiler/crates/kuna-console/src/classify.rs (Classifier::import_stub_slot)`
   follows constants through each instruction's raw p-code from the entry, and
   an entry is a stub when its only flow is an indirect jump to the value it
-  loaded from a relocated slot
-  (`decompiler/crates/kuna-analysis/src/loader/elf_dynseg.rs (import_slots)`; on
-  MIPS also an undefined symbol's global GOT entry), with no call, store or
-  conditional on the way and no wider-than-a-flag register left holding a value
-  computed from the caller's state (that is a tail call). `$gp`, i386 `%ebx` and
-  PowerPC `r30` start at their `_GLOBAL_OFFSET_TABLE_` values; a word read from a
-  literal pool may address a slot but is never jumped to; a MIPS lazy stub
-  calls the resolver in `GOT[0]` and forwards to the GOT entry of the symbol
-  index it passes in `$t8`. The probe runs only on an entry no section, import
-  name or lone jump has classified, so images with section headers keep their
-  kinds. A PowerPC `-fPIC` stub, which reads its slot through the calling unit's
+  loaded from an import slot
+  (`decompiler/crates/kuna-analysis/src/loader/elf_dynseg.rs (import_slots)`: a
+  symbol-bearing `DT_JMPREL` slot, or a slot another relocation or a MIPS global
+  GOT entry binds to an undefined function), with no call, store or
+  conditional on the way. A function that leaves a wider-than-a-flag register
+  holding a value computed from the caller's state, or holding a number other
+  than the slot's own address (an argument), is a tail call or a wrapper
+  instead; GNU stubs leave only the slot's address behind for the lazy
+  resolver. A pointer survives only a mask that clears a mode bit. `$gp`,
+  i386 `%ebx` and PowerPC `r30` start at their `_GLOBAL_OFFSET_TABLE_` values;
+  a word read from a literal pool may address a slot but is never jumped to; a
+  MIPS lazy stub calls the resolver in `GOT[0]` and forwards to the GOT entry
+  of the symbol index it passes in `$t8`. The probe runs only on an image
+  without section headers, and only on an entry no import name or lone jump has
+  classified, so images with section headers keep their kinds. A PowerPC
+  `-fPIC` stub, which reads its slot through the calling unit's
   own `.got2` pointer, is not recognized.
 - **Linked-image dynamic relocations** (kuna, `dynrelocs`, always on): the
   loader maps the `PT_LOAD` bytes the *linker* wrote, which is

@@ -295,45 +295,83 @@ pub struct ImportSlots {
 }
 
 /// Read [`ImportSlots`]. Empty for a non-ELF or static image.
+///
+/// A slot is an import slot when a `DT_JMPREL` entry names a symbol (a PLT
+/// slot, including one interposing the image's own export) or when another
+/// relocation, or a MIPS global GOT entry, binds it to an undefined function
+/// (`STT_FUNC`/`STT_NOTYPE`). A `GLOB_DAT` to a function the image defines is a
+/// local function pointer, not an import.
 pub fn import_slots(bytes: &[u8]) -> ImportSlots {
-    let Some(imports) = dynamic_imports(bytes) else { return ImportSlots::default() };
-    let mut out = ImportSlots {
-        slots: imports.got_to_name.into_keys().collect(),
-        pltgot: imports.pltgot,
-        ppc_got: None,
-        mips_got: None,
-    };
+    let mut out = ImportSlots::default();
     let Some(img) = Image::parse(bytes) else { return out };
     let Some(tags) = dynamic_tags(&img) else { return out };
-    let get = |t: i64| tags.iter().rev().find(|&&(tag, _)| tag == t as u64).map(|&(_, v)| v);
-    if img.u16at(18) == Some(object::elf::EM_PPC) {
-        out.ppc_got = get(object::elf::DT_PPC_GOT);
+    let get = |t: u64| tags.iter().rev().find(|&&(tag, _)| tag == t).map(|&(_, v)| v);
+    let (Some(symtab), Some(_)) = (get(DT_SYMTAB), get(DT_STRTAB)) else { return out };
+    out.pltgot = get(DT_PLTGOT);
+    let machine = img.u16at(18);
+    let mips = matches!(machine, Some(object::elf::EM_MIPS | object::elf::EM_MIPS_RS3_LE));
+    if machine == Some(object::elf::EM_PPC) {
+        out.ppc_got = get(object::elf::DT_PPC_GOT as u64);
     }
-    let (Some(got), Some(local), Some(gotsym), Some(symtabno), Some(symtab)) = (
-        out.pltgot,
-        get(object::elf::DT_MIPS_LOCAL_GOTNO),
-        get(object::elf::DT_MIPS_GOTSYM),
-        get(object::elf::DT_MIPS_SYMTABNO),
-        get(DT_SYMTAB as i64),
+    let abi_syment: u64 = if img.is64 { 24 } else { 16 };
+    let syment = get(DT_SYMENT).filter(|&s| s >= abi_syment).unwrap_or(abi_syment);
+    // `st_info` and `st_shndx` sit at 12 and 14 in `Elf32_Sym`, 4 and 6 in `Elf64_Sym`.
+    let (info_at, shndx_at) = if img.is64 { (4, 6) } else { (12, 14) };
+    let symbol = |index: u64| {
+        let off = index.checked_mul(syment).and_then(|d| symtab.checked_add(d)).and_then(|v| img.off_of(v))?;
+        Some((img.bytes.get(off.checked_add(info_at)?).copied()?, img.u16at(off.checked_add(shndx_at)?)?))
+    };
+    let imported_function = |index: u64| {
+        symbol(index).is_some_and(|(info, shndx)| {
+            shndx == object::elf::SHN_UNDEF && matches!(info & 0xf, object::elf::STT_FUNC | object::elf::STT_NOTYPE)
+        })
+    };
+    // MIPS64 little-endian stores `r_sym` in the low word of `r_info`.
+    let sym_of = |info: u64| match (img.is64, mips && img.le) {
+        (false, _) => info >> 8,
+        (true, true) => info & 0xffff_ffff,
+        (true, false) => info >> 32,
+    };
+    let jmprel = match get(DT_PLTREL) {
+        Some(DT_RELA) => Some(true),
+        Some(DT_REL) => Some(false),
+        _ => None,
+    };
+    if let (Some(rela), Some(base), Some(size)) = (jmprel, get(DT_JMPREL), get(DT_PLTRELSZ)) {
+        visit_reloc_table(&img, base, size, rela, &mut |_, slot, info, _| {
+            if sym_of(info) != 0 {
+                out.slots.insert(slot);
+            }
+        });
+    }
+    for (base, size, rela) in [(get(DT_RELA), get(DT_RELASZ), true), (get(DT_REL), get(DT_RELSZ), false)] {
+        let (Some(base), Some(size)) = (base, size) else { continue };
+        visit_reloc_table(&img, base, size, rela, &mut |_, slot, info, _| {
+            let index = sym_of(info);
+            if index != 0 && imported_function(index) {
+                out.slots.insert(slot);
+            }
+        });
+    }
+    let (Some(got), Some(local), Some(gotsym), Some(symtabno)) = (
+        out.pltgot.filter(|_| mips),
+        get(object::elf::DT_MIPS_LOCAL_GOTNO as u64),
+        get(object::elf::DT_MIPS_GOTSYM as u64),
+        get(object::elf::DT_MIPS_SYMTABNO as u64),
     ) else {
         return out;
     };
-    if !matches!(img.u16at(18), Some(object::elf::EM_MIPS | object::elf::EM_MIPS_RS3_LE)) {
-        return out;
-    }
-    let (word, syment) = if img.is64 { (8, 24) } else { (4, 16) };
+    let word: u64 = if img.is64 { 8 } else { 4 };
     out.mips_got = Some((got, local, gotsym, word));
-    // `st_shndx` sits at 14 in `Elf32_Sym` and 6 in `Elf64_Sym`.
-    let shndx_at = if img.is64 { 6 } else { 14 };
     // A corrupt count must not walk past the file.
-    for index in gotsym..symtabno.min(gotsym.saturating_add(img.bytes.len() as u64 / syment)) {
-        let undefined = symtab
-            .checked_add(index * syment)
-            .and_then(|v| img.off_of(v))
-            .and_then(|off| img.u16at(off + shndx_at))
-            == Some(object::elf::SHN_UNDEF);
-        if undefined {
-            out.slots.insert(got.wrapping_add(local.wrapping_add(index - gotsym).wrapping_mul(word)));
+    let end = symtabno.min(gotsym.saturating_add(img.bytes.len() as u64 / syment));
+    for index in gotsym..end {
+        let slot = local
+            .checked_add(index - gotsym)
+            .and_then(|entry| entry.checked_mul(word))
+            .and_then(|delta| got.checked_add(delta));
+        if let Some(slot) = slot.filter(|_| imported_function(index)) {
+            out.slots.insert(slot);
         }
     }
     out
