@@ -189,10 +189,10 @@ const ISA_MODE: &str = "ISA_MODE";
 
 /// `st_other & 0xf0 == STO_MIPS_MIPS16` (`0xf0`): the binutils marker for a
 /// MIPS16e function whose symbol value is the (even) entry. `MIPS_ElfExtension.java:298`.
-const STO_MIPS_MIPS16: u8 = 0xf0;
+pub(crate) const STO_MIPS_MIPS16: u8 = 0xf0;
 /// `st_other & 0xf0 == STO_MIPS_MICROMIPS` (`0x80`): the microMIPS function
 /// marker, the same alternate-ISA decode bit. `MIPS_ElfExtension.java:297`.
-const STO_MIPS_MICROMIPS: u8 = 0x80;
+pub(crate) const STO_MIPS_MICROMIPS: u8 = 0x80;
 
 /// Port of `MIPS_ElfExtension.applyIsaMode` (`MIPS_ElfExtension.java:412-432`):
 /// for each defined STT_FUNC marked MIPS16e/microMIPS, paint `ISA_MODE=1` at the
@@ -295,6 +295,10 @@ pub(crate) fn scan_mips_isa_markers(file: &object::File) -> AnalysisOutput {
                 }
             }
         }
+    }
+    // The same markers on the `PT_DYNAMIC` symbols of an image without sections.
+    for addr in super::elf_dynseg::alternate_isa_entries(file) {
+        out.context_paints.push(ContextPaint { addr, end: None, var: ISA_MODE, value: 1 });
     }
 
     out

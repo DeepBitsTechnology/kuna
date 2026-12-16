@@ -2513,8 +2513,32 @@ funcsym stream:
   therefore keeps its own function name. Other supported architectures scan
   executable load segments for a decoded target matching a relocation slot.
   PowerPC and MIPS are
-  excluded: neither resolves through a `.plt` code section at all, and both need a
-  section-derived anchor this path cannot supply.
+  excluded from that scan: neither resolves through a `.plt` code section at all,
+  and both need a section-derived anchor this path cannot supply.
+  On every architecture a sectionless ELF's defined `STT_FUNC` symbols name
+  their functions from the same hash-bounded table
+  (`decompiler/crates/kuna-analysis/src/loader/elf_dynseg/bindings.rs (read)`), and an
+  undefined `STT_FUNC` with a nonzero value names the stub at that value: the
+  canonical address of a non-PIC import, or a MIPS lazy-binding stub. An odd
+  value (or a MIPS16/microMIPS `st_other`) paints Thumb or `ISA_MODE` at the even
+  entry, as the section symbols' markers do
+  (`decompiler/crates/kuna-analysis/src/loader/elf_dynseg.rs (alternate_isa_entries)`).
+  Which of those entries are stubs is decided by what they do, not where they
+  are: `decompiler/crates/kuna-console/src/classify.rs (Classifier::import_stub_slot)`
+  follows constants through each instruction's raw p-code from the entry, and
+  an entry is a stub when its only flow is an indirect jump to the value it
+  loaded from a relocated slot
+  (`decompiler/crates/kuna-analysis/src/loader/elf_dynseg.rs (import_slots)`; on
+  MIPS also an undefined symbol's global GOT entry), with no call, store or
+  conditional on the way and no wider-than-a-flag register left holding a value
+  computed from the caller's state (that is a tail call). `$gp`, i386 `%ebx` and
+  PowerPC `r30` start at their `_GLOBAL_OFFSET_TABLE_` values; a word read from a
+  literal pool may address a slot but is never jumped to; a MIPS lazy stub
+  calls the resolver in `GOT[0]` and forwards to the GOT entry of the symbol
+  index it passes in `$t8`. The probe runs only on an entry no section, import
+  name or lone jump has classified, so images with section headers keep their
+  kinds. A PowerPC `-fPIC` stub, which reads its slot through the calling unit's
+  own `.got2` pointer, is not recognized.
 - **Linked-image dynamic relocations** (kuna, `dynrelocs`, always on): the
   loader maps the `PT_LOAD` bytes the *linker* wrote, which is
   not the image a process runs. Every slot filled by a dynamic relocation —

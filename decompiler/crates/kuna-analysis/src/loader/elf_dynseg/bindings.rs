@@ -35,6 +35,10 @@ pub(crate) struct Function<'a> {
 #[derive(Default)]
 pub(crate) struct Bindings<'a> {
     pub functions: Vec<Function<'a>>,
+    /// Import stubs named by an undefined function symbol's value.
+    pub stubs: Vec<Function<'a>>,
+    /// Entries of `functions` and `stubs` in the alternate ISA (Thumb, MIPS16, microMIPS).
+    pub alternate_isa: Vec<u64>,
     pub exports: HashSet<u64>,
     pub definitions: HashSet<u64>,
     pub slots: HashSet<u64>,
@@ -96,32 +100,41 @@ fn read<'a, Elf: FileHeader<Endian = Endianness>>(
     };
     let mut result = Bindings::default();
     let x86 = matches!(arch, object::Architecture::X86_64 | object::Architecture::X86_64_X32);
+    let mips = crate::loader::kuna_mipsabi::is_mips(arch);
     for sym in symbols {
         let function = sym.st_type() == elf::STT_FUNC;
         let resolver = x86 && sym.st_type() == elf::STT_GNU_IFUNC;
-        if !(function || resolver)
-            || !named(sym)
-            || !(1..elf::SHN_LORESERVE).contains(&sym.st_shndx(endian))
-        {
+        let shndx = sym.st_shndx(endian);
+        let value: u64 = sym.st_value(endian).into();
+        // An undefined function with a value names its stub: the canonical
+        // address of a non-PIC import, or a MIPS lazy-binding stub.
+        let stub = function && shndx == elf::SHN_UNDEF && value != 0;
+        if !(function || resolver) || !named(sym) || !(stub || (1..elf::SHN_LORESERVE).contains(&shndx)) {
             continue;
         }
-        let mut addr = sym.st_value(endian).into();
-        if arch == object::Architecture::Arm {
-            addr &= !1
-        }
+        // Bit 0 (or a MIPS `st_other` ISA marker) selects Thumb/MIPS16/microMIPS
+        // code at the even entry.
+        let odd = (arch == object::Architecture::Arm || mips) && value & 1 != 0
+            || mips && matches!(sym.st_other() & 0xf0, crate::loader::mips_markers::STO_MIPS_MIPS16 | crate::loader::mips_markers::STO_MIPS_MICROMIPS);
+        let addr = if arch == object::Architecture::Arm || mips { value & !1 } else { value };
         if img.phdrs.iter().any(|&(kind, flags, _, base, size)| {
             kind == PT_LOAD && flags & PF_X != 0 && addr.checked_sub(base).is_some_and(|d| d < size)
         }) {
+            let tail = &strings[sym.st_name(endian) as usize..];
+            // A long or shared string must not make reading names quadratic.
+            // Keep the function extent even when the name exceeds the limit.
+            let name = super::bounded_name(tail);
+            if odd {
+                result.alternate_isa.push(addr);
+            }
+            if stub {
+                result.stubs.push(Function { addr, size: 0, name });
+                continue;
+            }
             // IFUNC names denote the resolver definition, independently of
             // the ordinary function-export predicate below.
             result.definitions.insert(addr);
-            if x86 {
-                let tail = &strings[sym.st_name(endian) as usize..];
-                // A long or shared string must not make reading names quadratic.
-                // Keep the function extent even when the name exceeds the limit.
-                let name = super::bounded_name(tail);
-                result.functions.push(Function { addr, size: sym.st_size(endian).into(), name });
-            }
+            result.functions.push(Function { addr, size: sym.st_size(endian).into(), name });
             if exported_function(sym.st_info(), sym.st_other()) {
                 result.exports.insert(addr);
             }

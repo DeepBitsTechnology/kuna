@@ -335,3 +335,84 @@ fn a_macho_entry_point_row_is_flagged() {
         .collect();
     assert_eq!(flagged, vec!["main".to_string()], "exactly the LC_MAIN entry: {document}");
 }
+
+/// A copy of fixture `name` with its section header table erased, as firmware
+/// ships many ELFs: everything kuna learns about it comes from the program
+/// headers and `PT_DYNAMIC`.
+fn sectionless(name: &str) -> PathBuf {
+    let mut bytes = std::fs::read(fixture(name)).expect("read fixture");
+    let (shoff, shnum) = if bytes[4] == 2 { (0x28..0x30, 0x3a..0x40) } else { (0x20..0x24, 0x2e..0x34) };
+    bytes[shoff].fill(0);
+    bytes[shnum].fill(0);
+    let path = std::env::temp_dir().join(format!("kuna-sectionless-{}-{name}", std::process::id()));
+    std::fs::write(&path, bytes).expect("write section-less copy");
+    path
+}
+
+fn graph_rows(path: &str) -> std::collections::BTreeMap<u64, Value> {
+    rows(&graph(&[path, "--functions", "zz_none"]), "functions")
+        .into_iter()
+        .map(|row| (row["address"].as_u64().unwrap(), row))
+        .collect()
+}
+
+/// Without section headers an import stub is known by what it does — load a
+/// relocated import slot and jump through it — so every stub the sectioned image
+/// calls a thunk is one in its section-less copy too, forwarding to an `import`
+/// row for its slot. Covers the A32, Thumb, AArch64 (BTI/PAC, PAuth) and MIPS
+/// (PLT and lazy `.MIPS.stubs`) linkers' entries.
+#[test]
+fn sectionless_import_stubs_are_thunks_through_their_slots() {
+    for name in [
+        "fmt_arm",
+        "boundschecked_thumb.so",
+        "plt_import_aarch64",
+        "plt_import_aarch64_bti_pac",
+        "plt_import_aarch64_lld_pauth",
+        "plt_mips32",
+        "mipsstubs_noreturn_el.so",
+        "mipsstubs_noreturn_eb.so",
+    ] {
+        let sectioned = graph_rows(&fixture(name));
+        let copy = sectionless(name);
+        let stripped = graph_rows(copy.to_str().unwrap());
+        let _ = std::fs::remove_file(&copy);
+        let mut stubs = 0;
+        for (address, row) in &sectioned {
+            let Some(twin) = stripped.get(address) else { continue };
+            if row["kind"] != "thunk" {
+                continue;
+            }
+            stubs += 1;
+            assert_eq!(twin["kind"], "thunk", "{name} @ {address:#x}: {twin}");
+            assert_eq!(twin["name"], row["name"], "{name} @ {address:#x}");
+            let slot = twin["forwardsTo"].as_u64().unwrap_or_else(|| panic!("{name} @ {address:#x}: {twin}"));
+            let target = stripped.get(&slot).unwrap_or_else(|| panic!("{name}: no row for slot {slot:#x}"));
+            assert!(matches!(target["kind"].as_str(), Some("import" | "data")), "{name}: {target}");
+        }
+        assert!(stubs > 0, "{name}: no stub survived in both documents");
+    }
+}
+
+/// The exports of a section-less image are named from `PT_DYNAMIC`, at the even
+/// entry of a Thumb function, in the inventory and in the graph alike.
+#[test]
+fn sectionless_exports_keep_their_names() {
+    let copy = sectionless("boundschecked_thumb.so");
+    let path = copy.to_str().unwrap().to_string();
+    let stripped = graph_rows(&path);
+    let output = Command::new(env!("CARGO_BIN_EXE_kuna"))
+        .args(["functions", &path, "--json", "--sleighpath", &specs()])
+        .output()
+        .expect("spawn kuna functions");
+    let _ = std::fs::remove_file(&copy);
+    let inventory: Value = serde_json::from_slice(&output.stdout).expect("functions JSON");
+    for (address, export) in [(0x1230u64, "clear_obj"), (0x124a, "dup_obj")] {
+        assert_eq!(stripped[&address]["name"], export);
+        assert_eq!(stripped[&address]["kind"], "normal");
+        assert!(
+            inventory["functions"].as_array().unwrap().iter().any(|f| f["address"] == address && f["name"] == export),
+            "{export} missing from the inventory"
+        );
+    }
+}

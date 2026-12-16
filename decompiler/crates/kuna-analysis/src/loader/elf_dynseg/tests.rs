@@ -293,3 +293,72 @@ fn lazy_entries_use_their_resolver_at_a_nonstandard_alignment() {
     assert_eq!(stubs.len(), 1);
     assert_eq!((stubs[0].addr, stubs[0].name.as_slice()), (0x258, b"puts".as_slice()));
 }
+
+/// `bytes` with its section header table erased (`e_shoff`, `e_shnum`,
+/// `e_shstrndx` zeroed), the way firmware ships many ELFs.
+fn without_sections(mut bytes: Vec<u8>) -> Vec<u8> {
+    let (shoff, shnum) = if bytes[4] == 2 { (0x28..0x30, 0x3a..0x40) } else { (0x20..0x24, 0x2e..0x34) };
+    bytes[shoff].fill(0);
+    bytes[shnum].fill(0);
+    bytes
+}
+
+/// Without `.dynsym` the exports still come out of `PT_DYNAMIC`, on every
+/// architecture, at the even entry with the Thumb bit reported separately.
+#[test]
+fn sectionless_exports_come_from_the_hash_bounded_symbol_table() {
+    let bytes = without_sections(fixture("boundschecked_thumb.so"));
+    let file = object::File::parse(&*bytes).expect("parses");
+    assert_eq!(file.sections().count(), 0);
+    let found = bindings(&file, &bytes);
+    let mut names: Vec<_> = found
+        .functions
+        .iter()
+        .map(|f| (f.addr, String::from_utf8_lossy(f.name.unwrap()).into_owned()))
+        .collect();
+    names.sort();
+    assert_eq!(names, vec![(0x1230, "clear_obj".into()), (0x124a, "dup_obj".into())]);
+    assert!(found.exports.contains(&0x1230) && found.exports.contains(&0x124a));
+    let mut thumb = found.alternate_isa.clone();
+    thumb.sort();
+    assert_eq!(thumb, vec![0x1230, 0x124a]);
+    assert_eq!(alternate_isa_entries(&file), thumb);
+}
+
+/// An undefined function symbol with a value names its stub: here the MIPS
+/// lazy-binding stubs of a shared object. Its own exports stay exports.
+#[test]
+fn sectionless_undefined_values_name_import_stubs() {
+    let bytes = without_sections(fixture("mipsstubs_noreturn_el.so"));
+    let file = object::File::parse(&*bytes).expect("parses");
+    let found = bindings(&file, &bytes);
+    let stub = |name: &str| found.stubs.iter().find(|s| s.name == Some(name.as_bytes())).map(|s| s.addr);
+    assert_eq!(stub("memcpy"), Some(0x550));
+    assert_eq!(stub("fputs"), Some(0x5c0));
+    assert_eq!(found.stubs.len(), 8);
+    assert!(found.functions.iter().any(|f| f.addr == 0x390 && f.name == Some(&b"save"[..])));
+    assert!(!found.exports.contains(&0x550));
+}
+
+/// The import slots a stub may jump through: relocated slots everywhere, and on
+/// MIPS the global GOT entries of undefined symbols,
+/// `GOT[LOCAL_GOTNO + index - GOTSYM]`.
+#[test]
+fn import_slots_cover_relocated_and_mips_global_got_slots() {
+    let aarch64 = import_slots(&without_sections(fixture("plt_import_aarch64")));
+    assert!(aarch64.slots.contains(&0x402000));
+    assert_eq!(aarch64.mips_got, None);
+
+    let mips = import_slots(&without_sections(fixture("mipsstubs_noreturn_el.so")));
+    assert_eq!(mips.mips_got, Some((0x105f0, 4, 7, 4)));
+    // memcpy is symbol 15: 0x105f0 + (4 + 15 - 7) * 4.
+    assert!(mips.slots.contains(&0x10620));
+    // The first global entry is symbol GOTSYM (7, fputs); the local entries
+    // before it are not imports.
+    assert!(mips.slots.contains(&(0x105f0 + 4 * 4)));
+    assert!(!mips.slots.contains(&(0x105f0 + 4)));
+
+    let ppc = import_slots(&fixture("gotslot_ppc_gcc_smallpic.so"));
+    assert_eq!(ppc.ppc_got, Some(0x1ff4));
+    assert!(ppc.slots.contains(&0x2000));
+}

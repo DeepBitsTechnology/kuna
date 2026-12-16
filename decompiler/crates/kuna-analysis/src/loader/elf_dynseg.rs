@@ -36,6 +36,8 @@
 
 use std::collections::HashMap;
 
+use object::Object;
+
 const PT_LOAD: u32 = 1;
 const PT_DYNAMIC: u32 = 2;
 const PF_X: u32 = 1;
@@ -253,6 +255,88 @@ pub(crate) fn dynamic_imports(bytes: &[u8]) -> Option<DynImports> {
 
     });
     Some(DynImports { got_to_name, plt_slots, pltgot, tlsdesc })
+}
+
+/// The raw bytes of a parsed ELF, for the `PT_DYNAMIC` readers. `None` off ELF.
+pub fn elf_bytes<'a>(file: &object::File<'a>) -> Option<&'a [u8]> {
+    match file {
+        object::File::Elf32(elf) => Some(elf.data()),
+        object::File::Elf64(elf) => Some(elf.data()),
+        _ => None,
+    }
+}
+
+/// The even entries an image without section headers states are Thumb (ARM) or
+/// MIPS16/microMIPS code, from its `PT_DYNAMIC` symbols. Empty when the image has
+/// a section table, whose symbols say this instead.
+pub(crate) fn alternate_isa_entries(file: &object::File) -> Vec<u64> {
+    match elf_bytes(file) {
+        Some(bytes) if file.sections().next().is_none() => bindings(file, bytes).alternate_isa,
+        _ => Vec::new(),
+    }
+}
+
+/// The import linkage a stub can be recognized by, read from `PT_DYNAMIC` alone.
+#[derive(Default)]
+pub struct ImportSlots {
+    /// Every symbol-bearing `DT_JMPREL`/`DT_RELA`/`DT_REL` slot plus, on MIPS, the
+    /// global GOT entries of undefined symbols.
+    pub slots: std::collections::HashSet<u64>,
+    /// `DT_PLTGOT`: the GOT base a register-relative stub (i386 `%ebx`, MIPS
+    /// `$gp`) reads through.
+    pub pltgot: Option<u64>,
+    /// `DT_PPC_GOT`: `_GLOBAL_OFFSET_TABLE_`, which a PowerPC `-fpic` stub reads
+    /// through `r30`.
+    pub ppc_got: Option<u64>,
+    /// MIPS `(DT_PLTGOT, DT_MIPS_LOCAL_GOTNO, DT_MIPS_GOTSYM, word size)`: a lazy
+    /// stub calls the resolver in `GOT[0]` with a symbol index, whose global GOT
+    /// entry is `GOT[LOCAL_GOTNO + index - GOTSYM]`.
+    pub mips_got: Option<(u64, u64, u64, u64)>,
+}
+
+/// Read [`ImportSlots`]. Empty for a non-ELF or static image.
+pub fn import_slots(bytes: &[u8]) -> ImportSlots {
+    let Some(imports) = dynamic_imports(bytes) else { return ImportSlots::default() };
+    let mut out = ImportSlots {
+        slots: imports.got_to_name.into_keys().collect(),
+        pltgot: imports.pltgot,
+        ppc_got: None,
+        mips_got: None,
+    };
+    let Some(img) = Image::parse(bytes) else { return out };
+    let Some(tags) = dynamic_tags(&img) else { return out };
+    let get = |t: i64| tags.iter().rev().find(|&&(tag, _)| tag == t as u64).map(|&(_, v)| v);
+    if img.u16at(18) == Some(object::elf::EM_PPC) {
+        out.ppc_got = get(object::elf::DT_PPC_GOT);
+    }
+    let (Some(got), Some(local), Some(gotsym), Some(symtabno), Some(symtab)) = (
+        out.pltgot,
+        get(object::elf::DT_MIPS_LOCAL_GOTNO),
+        get(object::elf::DT_MIPS_GOTSYM),
+        get(object::elf::DT_MIPS_SYMTABNO),
+        get(DT_SYMTAB as i64),
+    ) else {
+        return out;
+    };
+    if !matches!(img.u16at(18), Some(object::elf::EM_MIPS | object::elf::EM_MIPS_RS3_LE)) {
+        return out;
+    }
+    let (word, syment) = if img.is64 { (8, 24) } else { (4, 16) };
+    out.mips_got = Some((got, local, gotsym, word));
+    // `st_shndx` sits at 14 in `Elf32_Sym` and 6 in `Elf64_Sym`.
+    let shndx_at = if img.is64 { 6 } else { 14 };
+    // A corrupt count must not walk past the file.
+    for index in gotsym..symtabno.min(gotsym.saturating_add(img.bytes.len() as u64 / syment)) {
+        let undefined = symtab
+            .checked_add(index * syment)
+            .and_then(|v| img.off_of(v))
+            .and_then(|off| img.u16at(off + shndx_at))
+            == Some(object::elf::SHN_UNDEF);
+        if undefined {
+            out.slots.insert(got.wrapping_add(local.wrapping_add(index - gotsym).wrapping_mul(word)));
+        }
+    }
+    out
 }
 
 /// Shared REL/RELA traversal for symbol naming and import binding.

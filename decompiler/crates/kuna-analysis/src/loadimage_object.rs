@@ -1224,26 +1224,28 @@ impl ObjectLoadImage {
         let mut segment_stubs = false;
         let names = if is_elf {
             let x86 = matches!(file.architecture(), Architecture::X86_64 | Architecture::X86_64_X32);
-            let bindings = (mips_linkage.is_none() && file.dynamic_symbol_table().is_none()
+            let bindings = (file.dynamic_symbol_table().is_none()
                 && (x86 || file.sections().next().is_none()))
                 .then(|| crate::loader::elf_dynseg::bindings(&file, bytes));
-            let (stubs, from_segments) = crate::loader::elf_plt::resolve_with_source(&file, bytes, bindings.as_ref());
+            let (stubs, from_segments) = crate::loader::elf_plt::resolve_with_source(
+                &file, bytes, bindings.as_ref().filter(|_| mips_linkage.is_none()));
             segment_stubs = from_segments;
+            // The exports `PT_DYNAMIC` defines, for an image whose `.dynsym` is not a section.
+            for sym in bindings.iter().flat_map(|b| b.functions.iter().chain(&b.stubs)) {
+                let Some(raw_name) = sym.name else { continue };
+                let name = crate::loader::elf_plt::strip_version(raw_name);
+                if name.is_empty() { continue; }
+                let symbol = FuncSym { addr: sym.addr, size: sym.size, name: demangle_funcsym_name(name, namechars) };
+                if seen.insert(sym.addr) {
+                    funcsyms.push(symbol);
+                } else {
+                    aliases.push(symbol);
+                }
+            }
             if let Some(linkage) = &mips_linkage {
                 elf_functions.bound_import_stubs.extend(linkage.stub_entries());
             } else {
                 if let Some(bindings) = bindings {
-                    for sym in bindings.functions {
-                        let Some(raw_name) = sym.name else { continue };
-                        let name = crate::loader::elf_plt::strip_version(raw_name);
-                        if name.is_empty() { continue; }
-                        let symbol = FuncSym { addr: sym.addr, size: sym.size, name: demangle_funcsym_name(name, namechars) };
-                        if seen.insert(sym.addr) {
-                            funcsyms.push(symbol);
-                        } else {
-                            aliases.push(symbol);
-                        }
-                    }
                     elf_functions.bound_import_slots = bindings.slots;
                     elf_functions.exports = bindings.exports;
                     elf_functions.definitions.extend(bindings.definitions);

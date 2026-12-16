@@ -245,6 +245,30 @@ fn export(args: &Args, label: &str) -> Result<String, String> {
     entries.sort_by_key(|entry| entry.addr.get_offset());
     let classifier =
         Classifier::from_object(&prog, Some(&file), entries.iter().map(|e| e.addr.get_offset()));
+    // An import stub only the probe recognizes (an image without section
+    // headers) forwards through its slot as a decoded veneer does: give the
+    // slot its row the same way.
+    let mut stub_slots: BTreeMap<u64, u64> = BTreeMap::new();
+    for index in 0..entries.len() {
+        let veneer = entries[index].addr.get_offset();
+        if !executable.contains(&veneer) || graph.veneer_slot(veneer).is_some() {
+            continue;
+        }
+        let Some(slot) = classifier.shape(&prog, &entries[index].name, veneer).1 else { continue };
+        stub_slots.insert(veneer, slot);
+        let Some(space) = entries[index].addr.get_space() else { continue };
+        if known_entries.insert(slot) {
+            let source = entries[index].clone();
+            entries.push(FunctionEntry {
+                addr: kuna_base::address::Address::new(std::rc::Rc::clone(space), slot),
+                size: 0,
+                object_location: None,
+                ..source
+            });
+        }
+    }
+    entries.sort_by_key(|entry| entry.addr.get_offset());
+    let stubs = Stubs { import_rows: stub_slots.values().copied().collect(), slots: stub_slots };
     let known: BTreeSet<u64> = entries.iter().map(|e| e.addr.get_offset()).collect();
 
     // Metadata resolves ELFv1 descriptors and Mach-O entry offsets; the inventory
@@ -260,6 +284,7 @@ fn export(args: &Args, label: &str) -> Result<String, String> {
                     &prog,
                     &classifier,
                     &graph,
+                    &stubs,
                     entry,
                     by_address.get(&entry.addr.get_offset()).copied(),
                     executable.contains(&entry.addr.get_offset()),
@@ -298,6 +323,13 @@ fn export(args: &Args, label: &str) -> Result<String, String> {
     Ok(format!("{}\n", dumps_indent2(&document)))
 }
 
+/// The import stubs only the classifier's slot probe recognized: stub → slot,
+/// and the slots, which are `import` rows.
+struct Stubs {
+    slots: BTreeMap<u64, u64>,
+    import_rows: BTreeSet<u64>,
+}
+
 /// One function row, keyed by `address`: `name` is not unique in the document,
 /// since a thunk, the pointer slot it forwards through and the callable they
 /// stand for are three rows under one name.
@@ -312,13 +344,18 @@ fn function_json(
     prog: &ConsoleProgram,
     classifier: &Classifier,
     graph: &CallGraph,
+    stubs: &Stubs,
     entry: &FunctionEntry,
     result: Option<&FuncResult>,
     executable: bool,
     image_entry: Option<u64>,
 ) -> Json {
     let address = entry.addr.get_offset();
-    let kind = function_kind(prog, classifier, entry, executable);
+    let kind = if !executable && stubs.import_rows.contains(&address) {
+        "import"
+    } else {
+        function_kind(prog, classifier, entry, executable)
+    };
     let code = result.and_then(|r| r.code.as_ref());
     Json::Object(vec![
         ("address".into(), number(address)),
@@ -352,7 +389,12 @@ fn function_json(
                 .map_or(Json::Null, |value| Json::Str(value.clone())),
         ),
         ("hasIndirectCalls".into(), Json::Bool(graph.has_indirect_calls(address))),
-        ("forwardsTo".into(), forwards_to(prog, graph, address).map_or(Json::Null, number)),
+        (
+            "forwardsTo".into(),
+            forwards_to(prog, graph, address)
+                .or_else(|| stubs.slots.get(&address).copied())
+                .map_or(Json::Null, number),
+        ),
         ("isEntryPoint".into(), Json::Bool(image_entry == Some(address))),
     ])
 }

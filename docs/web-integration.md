@@ -129,7 +129,9 @@ carry: `"kind"` —
 `"func"` | `"plt"` | `"thunk"`
 (`kuna-console/src/classify.rs`, shared with `kuna decompile-graph`: an `object`-crate
 re-parse marks entries inside import-stub
-sections — the `.plt` family, Mach-O symbol stubs — or named as imports as `"plt"`, and
+sections — the `.plt` family, Mach-O symbol stubs — or named as imports as `"plt"`, as is
+an ELF entry whose whole body loads a relocated import slot and jumps through it
+(`Classifier::import_stub_slot`, how a stub is known without section headers), and
 lone-jump entries (`ConsoleProgram::lone_jump_target`, direct-to-another-function or
 indirect) as `"thunk"`; the UI folds those below a divider). CLI:
 

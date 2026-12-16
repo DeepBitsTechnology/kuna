@@ -14,6 +14,9 @@
 //! * `"plt"`   — the entry VMA falls inside a stub section, or the name is an
 //!   imported symbol. (kuna's function names are demangled; an import that
 //!   only matches after demangling is caught by the range test instead.)
+//!   Failing both, an ELF entry whose whole body loads an import slot and jumps
+//!   through it ([`Classifier::import_stub_slot`]) — how a stub is known in an
+//!   image without section headers.
 //! * `"thunk"` — the entry's single instruction is a *lone jump*
 //!   ([`ConsoleProgram::lone_jump_target`]): direct to another known function
 //!   entry, or indirect (`jmp [mem]`) anywhere.
@@ -24,9 +27,9 @@
 //! entry-set test masks it (`vma & !1`), the same normalization
 //! `kuna_console::project::build_asm` applies to its labels.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 
-use crate::engine::ConsoleProgram;
+use crate::engine::{ConsoleProgram, RawPcodeOp, RawPcodeVarnode};
 use object::{Object, ObjectSection, ObjectSymbol};
 
 /// ELF sections that hold import/linkage stubs (procedure-linkage tables).
@@ -55,6 +58,24 @@ pub struct Classifier {
     /// Every known function-entry VMA, Thumb-masked (the "ANOTHER entry"
     /// test for a direct lone jump).
     entries: BTreeSet<u64>,
+    /// ELF import slots (relocated GOT/JMPREL slots), read from `PT_DYNAMIC`.
+    slots: HashSet<u64>,
+    /// Registers a stub may address its slot through, with their value at the
+    /// stub: MIPS `$gp`, i386 `%ebx`.
+    seeds: Vec<(Key, Val)>,
+    /// MIPS lazy binding: the resolver slot `GOT[0]`, the `$t8` register a stub
+    /// passes its symbol index in, and the index → slot map
+    /// ([`ImportSlots::mips_got`](kuna_analysis::loader::elf_dynseg::ImportSlots)).
+    lazy: Option<Lazy>,
+}
+
+/// See [`Classifier::lazy`].
+struct Lazy {
+    t8: Key,
+    got: u64,
+    local: u64,
+    gotsym: u64,
+    word: u64,
 }
 
 impl Classifier {
@@ -85,11 +106,65 @@ impl Classifier {
 
         let mut stub_ranges = Vec::new();
         let mut imports = BTreeSet::new();
+        let (mut slots, mut seeds, mut lazy) = (HashSet::new(), Vec::new(), None);
         if let Some(f) = file {
             collect_stub_ranges(f, &mut stub_ranges);
             collect_imports(f, &mut imports);
+            if let Some(bytes) = kuna_analysis::loader::elf_dynseg::elf_bytes(f) {
+                let linkage = kuna_analysis::loader::elf_dynseg::import_slots(bytes);
+                seeds = register_seeds(prog, linkage.pltgot, linkage.ppc_got);
+                lazy = linkage.mips_got.and_then(|(got, local, gotsym, word)| {
+                    Some(Lazy { t8: register_key(prog, "t8")?, got, local, gotsym, word })
+                });
+                slots = linkage.slots;
+            }
         }
-        Classifier { arm, stub_ranges, imports, entries }
+        Classifier { arm, stub_ranges, imports, entries, slots, seeds, lazy }
+    }
+
+    /// The import slot the ELF entry at `vma` jumps through, when its whole
+    /// body is that jump: straight-line code from the entry whose only flow is
+    /// an indirect jump to the value loaded from a relocated import slot, with
+    /// no call, conditional, return or store on the way. The slot address is
+    /// tracked through the raw p-code of each instruction ([`step`]), so the
+    /// test is the same on every architecture: an A32 `adr; add; ldr pc`, a
+    /// Thumb `bx pc` prefix, an AArch64 `adrp; ldr; add; br`, a MIPS
+    /// `lui; lw t9; jr t9` or `lw t9, off(gp); jr t9`, an x86 `jmp [slot]`,
+    /// a PowerPC `lis; lwz; mtctr; bctr`. A MIPS lazy-binding stub
+    /// (`lw t9, -0x7ff0(gp); move t7, ra; jalr t9; li t8, index`) calls the
+    /// resolver in `GOT[0]` instead; its slot is the global GOT entry of the
+    /// symbol index it passes in `$t8`. `None` off ELF or for anything else.
+    pub fn import_stub_slot(&self, prog: &ConsoleProgram, vma: u64) -> Option<u64> {
+        if self.slots.is_empty() {
+            return None;
+        }
+        let mut state = self.seeds.clone();
+        let mut dirty = false;
+        let mut at = self.normalize(vma);
+        for _ in 0..MAX_STUB_INSNS {
+            // Advisory probe: a decode error or translator panic is "not a stub".
+            let decoded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| prog.raw_pcode_at(at)));
+            let (len, ops) = decoded.ok()?.ok()?;
+            let resolver = self.lazy.as_ref().map(|lazy| lazy.got);
+            let memory = |a, size| read_word(prog, a, size);
+            match step(&mut state, &mut dirty, &ops, &self.slots, resolver, &memory)? {
+                Flow::Next => at = at.checked_add(u64::try_from(len).ok().filter(|&l| l > 0)?)?,
+                Flow::Jump(target) => at = self.normalize(target),
+                Flow::Slot(slot) => return (!dirty).then_some(slot),
+                // The lazy-binding protocol hands the resolver the caller's `$ra`
+                // in `$t7`, so that copy does not make the stub do work.
+                Flow::Lazy => {
+                    let lazy = self.lazy.as_ref()?;
+                    let Some(&(_, Val::Const(index))) = state.iter().rev().find(|(k, _)| *k == lazy.t8) else {
+                        return None;
+                    };
+                    let entry = lazy.local.checked_add(index.checked_sub(lazy.gotsym)?)?;
+                    let slot = lazy.got.checked_add(entry.checked_mul(lazy.word)?)?;
+                    return self.slots.contains(&slot).then_some(slot);
+                }
+            }
+        }
+        None
     }
 
     /// Thumb-mask an ARM VMA (identity elsewhere).
@@ -103,6 +178,12 @@ impl Classifier {
 
     /// Classify one function entry (see the module doc for the rules).
     pub fn kind(&self, prog: &ConsoleProgram, name: &str, vma: u64) -> &'static str {
+        self.shape(prog, name, vma).0
+    }
+
+    /// [`Self::kind`], with the import slot when the slot probe
+    /// ([`Self::import_stub_slot`]) is what made the entry a `"plt"`.
+    pub fn shape(&self, prog: &ConsoleProgram, name: &str, vma: u64) -> (&'static str, Option<u64>) {
         let norm = self.normalize(vma);
         // An entry with no mapped bytes is an EXTERNAL — a relocatable object's
         // undefined symbol, bound to a synthetic address purely so a call to it
@@ -111,12 +192,12 @@ impl Classifier {
         // cannot catch it, since kuna's names are demangled
         // (`CellClass::Cell_Coord`) while the symbol table's are not.
         if !prog.vma_bytes_mapped(norm) {
-            return "plt";
+            return ("plt", None);
         }
         if self.stub_ranges.iter().any(|&(s, e)| norm >= s && norm < e)
             || self.imports.contains(name)
         {
-            return "plt";
+            return ("plt", None);
         }
         match prog.lone_jump_target(norm) {
             // Direct lone jump: a thunk only if it lands on ANOTHER known
@@ -124,17 +205,213 @@ impl Classifier {
             Some(Some(target)) => {
                 let t = self.normalize(target);
                 if t != norm && self.entries.contains(&t) {
-                    "thunk"
-                } else {
-                    "func"
+                    return ("thunk", None);
                 }
             }
             // Indirect lone jump (`jmp [mem]`): a stub-shaped trampoline even
             // outside a recognized stub section.
-            Some(None) => "thunk",
-            None => "func",
+            Some(None) => return ("thunk", None),
+            None => {}
+        }
+        match self.import_stub_slot(prog, norm) {
+            Some(slot) => ("plt", Some(slot)),
+            None => ("func", None),
         }
     }
+}
+
+/// The most instructions an import stub may take to reach its jump: GNU ld's
+/// A32 `--long-plt` entry takes four, a Thumb-prefixed one six, an AArch64 BTI
+/// entry five.
+const MAX_STUB_INSNS: usize = 6;
+
+/// A storage location: space name, offset, size.
+type Key = (String, u64, u32);
+
+/// What the probe knows a location holds.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Val {
+    Const(u64),
+    /// A number read out of the image.
+    Loaded(u64),
+    /// The pointer loaded from this import slot.
+    Slot(u64),
+    /// The MIPS lazy resolver, loaded from `GOT[0]`.
+    Resolver,
+    /// Computed from known values only, but nothing the probe follows (a mode
+    /// flag, a condition).
+    Derived,
+}
+
+/// How an instruction passes control on, as far as [`step`] is concerned.
+#[derive(Debug, PartialEq)]
+enum Flow {
+    /// Falls through to the next instruction.
+    Next,
+    /// Jumps to a known code address (`bx pc`).
+    Jump(u64),
+    /// Jumps to the pointer loaded from this import slot.
+    Slot(u64),
+    /// Calls the MIPS lazy resolver.
+    Lazy,
+}
+
+/// `$gp` on MIPS (`DT_PLTGOT + 0x7ff0`, the ABI's `_gp`), `%ebx` on i386 and
+/// `r30` on 32-bit PowerPC (`_GLOBAL_OFFSET_TABLE_`): the GOT pointers a stub
+/// inherits from its caller. A PowerPC `-fPIC` caller points `r30` into its own
+/// `.got2` instead, which no stub can be read against.
+fn register_seeds(prog: &ConsoleProgram, pltgot: Option<u64>, ppc_got: Option<u64>) -> Vec<(Key, Val)> {
+    let archid = &prog.arch().archid;
+    let (name, value) = match (pltgot, ppc_got) {
+        (Some(got), _) if archid.starts_with("MIPS:") => ("gp", got.wrapping_add(0x7ff0)),
+        (Some(got), _) if archid.starts_with("x86:LE:32:") => ("EBX", got),
+        (_, Some(got)) if archid.starts_with("PowerPC:") => ("r30", got),
+        _ => return Vec::new(),
+    };
+    register_key(prog, name).map(|key| (key, Val::Const(value))).into_iter().collect()
+}
+
+fn register_key(prog: &ConsoleProgram, name: &str) -> Option<Key> {
+    let reg = prog.arch().translate().get_register(name).ok()?;
+    Some((reg.space.as_ref()?.get_name().to_string(), reg.offset, reg.size))
+}
+
+/// The `size`-byte word of the image at `vma`, in its byte order.
+fn read_word(prog: &ConsoleProgram, vma: u64, size: u32) -> Option<u64> {
+    let bytes = prog.read_bytes(vma, usize::try_from(size).ok().filter(|&n| (1..=8).contains(&n))?)?;
+    let fold = |acc: u64, &b: &u8| acc << 8 | u64::from(b);
+    Some(if prog.arch().translate().is_big_endian() {
+        bytes.iter().fold(0, fold)
+    } else {
+        bytes.iter().rev().fold(0, fold)
+    })
+}
+
+fn key(v: &RawPcodeVarnode) -> Key {
+    (v.space.clone(), v.offset, v.size)
+}
+
+fn mask(value: u64, size: u32) -> u64 {
+    if size >= 8 {
+        value
+    } else {
+        value & ((1u64 << (size * 8)) - 1)
+    }
+}
+
+/// The value `v` holds: a constant, an import slot named as a memory operand,
+/// or what an earlier op of the stub wrote there.
+fn read(state: &[(Key, Val)], v: &RawPcodeVarnode, slots: &HashSet<u64>) -> Option<Val> {
+    match v.space.as_str() {
+        "const" => Some(Val::Const(v.offset)),
+        "register" | "unique" => state.iter().rev().find(|(k, _)| *k == key(v)).map(|&(_, val)| val),
+        _ => slots.contains(&v.offset).then_some(Val::Slot(v.offset)),
+    }
+}
+
+/// Record `val` (or forget, with `None`) at `out`, dropping whatever overlapped it.
+fn write(state: &mut Vec<(Key, Val)>, out: &RawPcodeVarnode, val: Option<Val>) {
+    let (lo, hi) = (out.offset, out.offset.saturating_add(u64::from(out.size)));
+    state.retain(|((space, off, size), _)| {
+        *space != out.space || *off >= hi || off.saturating_add(u64::from(*size)) <= lo
+    });
+    if let Some(val) = val {
+        state.push((key(out), val));
+    }
+}
+
+/// Run one instruction's raw p-code over `state`. `None` when the instruction
+/// is anything a stub does not do: a call, return, conditional or unresolved
+/// jump, or a store. Sets `dirty` when it leaves a register holding a value
+/// computed from the caller's state (an argument it adjusts, a pointer it
+/// dereferences): a function that does that and then jumps through a slot is a
+/// tail call, not a stub.
+///
+/// `memory` reads a word of the image, for an address taken from a literal pool
+/// (a MIPS16 PLT entry); a value read that way is [`Val::Loaded`], which may
+/// address a slot but is never jumped to, since a pointer in the file is not
+/// the one the loader leaves there. `resolver` is the MIPS `GOT[0]`: loading it
+/// gives [`Val::Resolver`], and an indirect call to that is [`Flow::Lazy`].
+fn step(
+    state: &mut Vec<(Key, Val)>,
+    dirty: &mut bool,
+    ops: &[RawPcodeOp],
+    slots: &HashSet<u64>,
+    resolver: Option<u64>,
+    memory: &dyn Fn(u64, u32) -> Option<u64>,
+) -> Option<Flow> {
+    for op in ops {
+        let input = |i: usize| op.inputs.get(i).and_then(|v| read(state, v, slots));
+        // A number, and whether it came out of memory.
+        let num = |i: usize| match input(i) {
+            Some(Val::Const(c)) => Some((c, false)),
+            Some(Val::Loaded(c)) => Some((c, true)),
+            _ => None,
+        };
+        let number = |(value, loaded): (u64, bool)| if loaded { Val::Loaded(value) } else { Val::Const(value) };
+        let unary = |f: &dyn Fn(u64) -> u64| num(0).map(|(a, l)| number((f(a), l)));
+        let binary = |f: &dyn Fn(u64, u64) -> u64| {
+            num(0).zip(num(1)).map(|((a, la), (b, lb))| number((f(a, b), la || lb)))
+        };
+        let pointer = |i: usize| matches!(input(i), Some(Val::Slot(_) | Val::Resolver));
+        let val = match op.opcode {
+            "BRANCHIND" => {
+                return match input(0)? {
+                    Val::Slot(slot) => Some(Flow::Slot(slot)),
+                    Val::Const(target) => Some(Flow::Jump(target)),
+                    Val::Loaded(_) | Val::Resolver | Val::Derived => None,
+                };
+            }
+            "CALLIND" if input(0) == Some(Val::Resolver) => return Some(Flow::Lazy),
+            "BRANCH" | "CBRANCH" | "CALL" | "CALLIND" | "RETURN" | "STORE" => return None,
+            "COPY" => input(0),
+            "LOAD" => match num(1) {
+                Some((a, _)) if slots.contains(&a) => Some(Val::Slot(a)),
+                Some((a, _)) if resolver == Some(a) => Some(Val::Resolver),
+                Some((a, _)) => op.output.as_ref().and_then(|out| memory(a, out.size)).map(Val::Loaded),
+                None => None,
+            },
+            // An authentication or mode-bit clear hands back the pointer it was given.
+            "CALLOTHER" => op.inputs.iter().skip(1).find_map(|v| match read(state, v, slots) {
+                Some(Val::Slot(s)) => Some(Val::Slot(s)),
+                _ => None,
+            }),
+            // Clearing a mode bit (`jr`, `bx`) keeps the pointer.
+            "INT_AND" if pointer(1) => input(1),
+            "INT_AND" | "INT_ZEXT" if pointer(0) => input(0),
+            "SUBPIECE" if pointer(0) => input(0).filter(|_| num(1) == Some((0, false))),
+            "INT_ADD" => binary(&|a, b| a.wrapping_add(b)),
+            "INT_SUB" => binary(&|a, b| a.wrapping_sub(b)),
+            "INT_AND" => binary(&|a, b| a & b),
+            "INT_OR" => binary(&|a, b| a | b),
+            "INT_XOR" => binary(&|a, b| a ^ b),
+            "INT_MULT" => binary(&|a, b| a.wrapping_mul(b)),
+            "INT_LEFT" => binary(&|a, b| a.checked_shl(b as u32).unwrap_or(0)),
+            "INT_RIGHT" => binary(&|a, b| a.checked_shr(b as u32).unwrap_or(0)),
+            "SUBPIECE" => binary(&|a, b| a.checked_shr(8 * b as u32).unwrap_or(0)),
+            "INT_ZEXT" => unary(&|a| a),
+            "INT_2COMP" => unary(&|a| a.wrapping_neg()),
+            "INT_NEGATE" => unary(&|a| !a),
+            "INT_SEXT" => {
+                let bits = 64 - 8 * op.inputs.first().map_or(8, |v| v.size.min(8));
+                unary(&|a| (((a << bits) as i64) >> bits) as u64)
+            }
+            _ => None,
+        };
+        let known = op.inputs.iter().all(|v| read(state, v, slots).is_some());
+        let val = val.or(known.then_some(Val::Derived));
+        if let Some(out) = &op.output {
+            // A one-byte register is a condition flag, which carries no argument.
+            *dirty |= val.is_none() && out.space == "register" && out.size > 1;
+            let val = match val {
+                Some(Val::Const(c)) => Some(Val::Const(mask(c, out.size))),
+                Some(Val::Loaded(c)) => Some(Val::Loaded(mask(c, out.size))),
+                other => other,
+            };
+            write(state, out, val);
+        }
+    }
+    Some(Flow::Next)
 }
 
 /// The `[start, end)` VMA ranges of every import-stub section (nonzero size).
@@ -199,5 +476,120 @@ fn collect_imports(f: &object::File, out: &mut BTreeSet<String>) {
             }
         }
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn vn(space: &str, offset: u64, size: u32) -> RawPcodeVarnode {
+        RawPcodeVarnode { space: space.into(), offset, size }
+    }
+
+    fn op(opcode: &'static str, output: Option<RawPcodeVarnode>, inputs: Vec<RawPcodeVarnode>) -> RawPcodeOp {
+        RawPcodeOp { opcode, output, inputs }
+    }
+
+    fn c(value: u64) -> RawPcodeVarnode {
+        vn("const", value, 4)
+    }
+
+    fn reg(offset: u64) -> RawPcodeVarnode {
+        vn("register", offset, 4)
+    }
+
+    /// Run whole instructions the way [`Classifier::import_stub_slot`] does.
+    fn run(insns: &[Vec<RawPcodeOp>], slots: &[u64], memory: &dyn Fn(u64, u32) -> Option<u64>) -> (Option<Flow>, bool) {
+        let slots: HashSet<u64> = slots.iter().copied().collect();
+        let (mut state, mut dirty) = (Vec::new(), false);
+        for insn in insns {
+            match step(&mut state, &mut dirty, insn, &slots, Some(0x9000), memory) {
+                Some(Flow::Next) => continue,
+                other => return (other, dirty),
+            }
+        }
+        (Some(Flow::Next), dirty)
+    }
+
+    fn no_memory(_: u64, _: u32) -> Option<u64> {
+        None
+    }
+
+    /// GNU ld's A32 entry, as the ARM spec lifts it: `adr ip`, `add ip`, then a
+    /// pre-indexed load into `pc` that clears the Thumb bit before jumping.
+    #[test]
+    fn an_a32_plt_entry_jumps_through_its_slot() {
+        let ip = || reg(0x50);
+        let insns = vec![
+            vec![op("COPY", Some(ip()), vec![c(0x13f0)])],
+            vec![
+                op("INT_ADD", Some(ip()), vec![ip(), c(0xe000)]),
+                // Condition flags from the caller's carry are not work.
+                op("BOOL_AND", Some(vn("register", 0x68, 1)), vec![vn("register", 0x62, 1), c(1)]),
+            ],
+            vec![
+                op("INT_ADD", Some(ip()), vec![ip(), c(0xdd4)]),
+                op("LOAD", Some(vn("unique", 0xa7300, 4)), vec![vn("const", 3, 8), ip()]),
+                op("INT_AND", Some(reg(0x5c)), vec![vn("unique", 0xa7300, 4), c(0xffff_fffe)]),
+                op("BRANCHIND", None, vec![reg(0x5c)]),
+            ],
+        ];
+        assert_eq!(run(&insns, &[0x101c4], &no_memory), (Some(Flow::Slot(0x101c4)), false));
+        // The same code through a slot no relocation names is not an import stub.
+        assert_eq!(run(&insns, &[0x101c8], &no_memory).0, None);
+    }
+
+    /// A function that adjusts an argument and then jumps through the GOT is a
+    /// tail call: the jump resolves, but the stub is dirty.
+    #[test]
+    fn work_before_the_jump_makes_a_tail_call_not_a_stub() {
+        let insns = vec![
+            vec![op("INT_ADD", Some(reg(0x38)), vec![reg(0x38), c(1)])],
+            vec![
+                op("LOAD", Some(reg(0x0)), vec![vn("const", 3, 8), vn("const", 0x3fc0, 8)]),
+                op("BRANCHIND", None, vec![reg(0x0)]),
+            ],
+        ];
+        assert_eq!(run(&insns, &[0x3fc0], &no_memory), (Some(Flow::Slot(0x3fc0)), true));
+    }
+
+    /// A MIPS16 entry takes its slot's address from a literal pool. The word read
+    /// out of the image addresses the slot, but is never itself jumped to.
+    #[test]
+    fn a_literal_pool_word_addresses_a_slot_but_is_not_a_target() {
+        let memory = |a: u64, _| (a == 0x44a6fc).then_some(0x45bb44);
+        let load_slot = vec![
+            vec![op("LOAD", Some(reg(0x8)), vec![vn("const", 3, 8), c(0x44a6fc)])],
+            vec![
+                op("LOAD", Some(reg(0xc)), vec![vn("const", 3, 8), reg(0x8)]),
+                op("BRANCHIND", None, vec![reg(0xc)]),
+            ],
+        ];
+        assert_eq!(run(&load_slot, &[0x45bb44], &memory).0, Some(Flow::Slot(0x45bb44)));
+        let jump_to_word = vec![vec![
+            op("LOAD", Some(reg(0x8)), vec![vn("const", 3, 8), c(0x44a6fc)]),
+            op("BRANCHIND", None, vec![reg(0x8)]),
+        ]];
+        assert_eq!(run(&jump_to_word, &[0x45bb44], &memory).0, None);
+    }
+
+    /// A MIPS lazy-binding stub calls the resolver in `GOT[0]`; a call or a
+    /// store anywhere else ends the probe.
+    #[test]
+    fn only_the_resolver_call_and_slot_jumps_end_a_stub() {
+        let lazy = vec![vec![
+            op("LOAD", Some(reg(0x64)), vec![vn("const", 3, 8), c(0x9000)]),
+            op("COPY", Some(reg(0x3c)), vec![reg(0x7c)]),
+            op("CALLIND", None, vec![reg(0x64)]),
+        ]];
+        assert_eq!(run(&lazy, &[], &no_memory), (Some(Flow::Lazy), true));
+        let call = vec![vec![
+            op("LOAD", Some(reg(0x64)), vec![vn("const", 3, 8), c(0x100)]),
+            op("CALLIND", None, vec![reg(0x64)]),
+        ]];
+        assert_eq!(run(&call, &[0x100], &no_memory).0, None);
+        let store = vec![vec![op("STORE", None, vec![vn("const", 3, 8), c(0x100), c(0)])]];
+        assert_eq!(run(&store, &[0x100], &no_memory).0, None);
     }
 }
