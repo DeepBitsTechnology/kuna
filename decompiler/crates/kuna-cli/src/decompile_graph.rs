@@ -292,7 +292,7 @@ fn export(args: &Args, label: &str) -> Result<String, String> {
         .chain(graph.forwarding_veneers().into_iter().map(|(_, slot)| slot).filter(|&slot| classifier.is_import_slot(slot)))
         .filter(|slot| !executable.contains(slot))
         .collect();
-    let stubs = Stubs { import_rows, slots: stub_slots };
+    let stubs = Stubs { import_rows, slots: stub_slots, sectioned: file.sections().next().is_some() };
     // A slot row is named by its relocation, whichever stub materialized it.
     for entry in entries.iter_mut().filter(|e| stubs.import_rows.contains(&e.addr.get_offset())) {
         if let Some(name) = classifier.import_slot_name(entry.addr.get_offset()) {
@@ -315,6 +315,7 @@ fn export(args: &Args, label: &str) -> Result<String, String> {
                     &classifier,
                     &graph,
                     &stubs,
+                    &known,
                     entry,
                     by_address.get(&entry.addr.get_offset()).copied(),
                     executable.contains(&entry.addr.get_offset()),
@@ -358,6 +359,8 @@ fn export(args: &Args, label: &str) -> Result<String, String> {
 struct Stubs {
     slots: BTreeMap<u64, u64>,
     import_rows: BTreeSet<u64>,
+    /// The image has section headers, so none of this applies.
+    sectioned: bool,
 }
 
 /// One function row, keyed by `address`: `name` is not unique in the document,
@@ -375,6 +378,7 @@ fn function_json(
     classifier: &Classifier,
     graph: &CallGraph,
     stubs: &Stubs,
+    known: &BTreeSet<u64>,
     entry: &FunctionEntry,
     result: Option<&FuncResult>,
     executable: bool,
@@ -423,6 +427,9 @@ fn function_json(
             "forwardsTo".into(),
             forwards_to(prog, graph, address)
                 .or_else(|| stubs.slots.get(&address).copied())
+                // A target outside the inventory would name a row that is not
+                // there; a sectioned image keeps its existing output.
+                .filter(|target| stubs.sectioned || known.contains(target))
                 .map_or(Json::Null, number),
         ),
         ("isEntryPoint".into(), Json::Bool(image_entry == Some(address))),

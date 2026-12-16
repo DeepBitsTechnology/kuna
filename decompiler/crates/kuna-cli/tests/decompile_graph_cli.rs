@@ -527,3 +527,23 @@ fn sectionless_a32_export_after_a_thumb_one_stays_a32() {
     let assembly = bar["assembly"].as_str().unwrap_or_default();
     assert!(assembly.lines().next().is_some_and(|l| l.contains("add r0,r0,#0x2")), "{assembly}");
 }
+
+/// The ELF entry point says its mode the way a symbol does: a hidden A32 entry
+/// after a Thumb export, with no dynamic symbol of its own, decodes as A32.
+#[test]
+fn sectionless_a32_entry_point_after_a_thumb_export_stays_a32() {
+    let copy = sectionless("arm_hidden_a32_entry_le32.so", "entry");
+    let document = graph(&[copy.to_str().unwrap()]);
+    let _ = std::fs::remove_file(&copy);
+    let functions = rows(&document, "functions");
+    let entry = functions.iter().find(|r| r["isEntryPoint"] == true).expect("entry row");
+    let assembly = entry["assembly"].as_str().unwrap_or_default();
+    assert!(assembly.lines().next().is_some_and(|l| l.contains("add r0,r0,#0x2")), "{assembly}");
+    // No `forwardsTo` names an address that is not a row.
+    let addresses: BTreeSet<u64> = functions.iter().filter_map(|r| r["address"].as_u64()).collect();
+    for row in &functions {
+        if let Some(target) = row["forwardsTo"].as_u64() {
+            assert!(addresses.contains(&target), "{row}");
+        }
+    }
+}

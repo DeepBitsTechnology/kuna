@@ -277,6 +277,13 @@ pub(crate) fn isa_entries(file: &object::File) -> Vec<(u64, bool)> {
         for (addr, alternate) in bindings(file, bytes).isa {
             *modes.entry(addr).or_insert(alternate) |= alternate;
         }
+        // The entry point states its mode the same way, symbol or not.
+        let entry = file.entry();
+        let arm_or_mips = file.architecture() == object::Architecture::Arm
+            || super::kuna_mipsabi::is_mips(file.architecture());
+        if entry != 0 && arm_or_mips {
+            modes.entry(entry & !1).or_insert(entry & 1 != 0);
+        }
     }
     // A base-ISA entry only needs saying after an alternate-ISA one; an image
     // with none keeps the default and paints nothing.
