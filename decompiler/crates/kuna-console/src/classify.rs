@@ -75,6 +75,7 @@ pub struct Classifier {
 
 /// See [`Classifier::lazy`].
 struct Lazy {
+    t7: Key,
     t8: Key,
     got: u64,
     local: u64,
@@ -120,7 +121,7 @@ impl Classifier {
                 let linkage = kuna_analysis::loader::elf_dynseg::import_slots(bytes);
                 seeds = register_seeds(prog, linkage.pltgot, linkage.ppc_got);
                 lazy = linkage.mips_got.and_then(|(got, local, gotsym, word)| {
-                    Some(Lazy { t8: register_key(prog, "t8")?, got, local, gotsym, word })
+                    Some(Lazy { t7: register_key(prog, "t7")?, t8: register_key(prog, "t8")?, got, local, gotsym, word })
                 });
                 slots = linkage.slots;
                 slot_names = linkage
@@ -162,7 +163,18 @@ impl Classifier {
         }
         let mut probe = Probe { state: self.seeds.clone(), ..Probe::default() };
         let memory = |a, size| read_word(prog, a, size);
-        let ctx = Ctx { slots: &self.slots, resolver: self.lazy.as_ref().map(|lazy| lazy.got), word: self.word, memory: &memory };
+        let mode_bits = match prog.arch().archid.split(':').next() {
+            Some("ARM" | "MIPS") => 1,
+            Some("PowerPC") => 3,
+            _ => 0,
+        };
+        let ctx = Ctx {
+            slots: &self.slots,
+            resolver: self.lazy.as_ref().map(|lazy| lazy.got),
+            word: self.word,
+            mode_bits,
+            memory: &memory,
+        };
         let mut at = self.normalize(vma);
         for _ in 0..MAX_STUB_INSNS {
             // Advisory probe: a decode error or translator panic is "not a stub".
@@ -174,16 +186,16 @@ impl Classifier {
                 // A stub hands its caller's arguments on untouched: it writes no
                 // parameter register of the calling convention.
                 Flow::Slot(slot) => {
-                    let clean = !probe.dirty
+                    let clean = probe.dirty.is_empty()
                         && !passes_arguments(&probe, slot)
                         && !probe.wrote.iter().any(|k| is_parameter(prog, k));
                     return clean.then_some(slot);
                 }
                 // The lazy-binding protocol hands the resolver the caller's `$ra`
-                // in `$t7`, so that copy does not make the stub do work.
+                // in `$t7`; that copy is the only caller state a lazy stub may move.
                 Flow::Lazy => {
                     let lazy = self.lazy.as_ref()?;
-                    if probe.wrote.iter().any(|k| is_parameter(prog, k)) {
+                    if probe.wrote.iter().any(|k| is_parameter(prog, k)) || probe.dirty.iter().any(|k| *k != lazy.t7) {
                         return None;
                     }
                     let Some(&(_, Val::Const(index))) = probe.state.iter().rev().find(|(k, _)| *k == lazy.t8) else {
@@ -264,8 +276,8 @@ type Key = (String, u64, u32);
 struct Probe {
     /// What each location holds.
     state: Vec<(Key, Val)>,
-    /// A register (wider than a flag) holds a value computed from the caller's state.
-    dirty: bool,
+    /// Registers (wider than a flag) left holding a value computed from the caller's state.
+    dirty: Vec<Key>,
     /// Registers written and not read since.
     fresh: Vec<Key>,
     /// Every register written.
@@ -280,6 +292,9 @@ struct Ctx<'a> {
     resolver: Option<u64>,
     /// Pointer width in bytes.
     word: u32,
+    /// Address bits an indirect jump does not use as address: the ARM/MIPS ISA
+    /// mode bit, PowerPC's two alignment bits; none elsewhere.
+    mode_bits: u64,
     memory: &'a dyn Fn(u64, u32) -> Option<u64>,
 }
 
@@ -388,10 +403,12 @@ fn overlaps((space, off, size): &Key, v: &RawPcodeVarnode) -> bool {
 /// stubs leave only the slot's address behind (A32 `ip`, AArch64 `x16`, MIPS
 /// `t8`), for the lazy resolver.
 fn passes_arguments(probe: &Probe, slot: u64) -> bool {
-    probe.fresh.iter().filter(|k| k.2 > 1).any(|k| {
+    probe.fresh.iter().any(|k| {
         match probe.state.iter().rev().find(|(held, _)| held == k).map(|&(_, val)| val) {
+            // A byte register set to a number is an argument too (x86-64 `%al`,
+            // the vector count of a variadic call); a computed byte is a flag.
             Some(Val::Const(c) | Val::Loaded(c)) => c != slot,
-            Some(Val::Derived) => true,
+            Some(Val::Derived) => k.2 > 1,
             _ => false,
         }
     })
@@ -418,7 +435,7 @@ fn write(state: &mut Vec<(Key, Val)>, out: &RawPcodeVarnode, val: Option<Val>) {
 /// gives [`Val::Resolver`], and an indirect call to that is [`Flow::Lazy`].
 fn step(probe: &mut Probe, ops: &[RawPcodeOp], ctx: &Ctx) -> Option<Flow> {
     let Probe { state, dirty, fresh, wrote } = probe;
-    let Ctx { slots, resolver, word, memory } = *ctx;
+    let Ctx { slots, resolver, word, mode_bits, memory } = *ctx;
     for op in ops {
         for v in op.inputs.iter().filter(|v| v.space == "register") {
             fresh.retain(|k| !overlaps(k, v));
@@ -436,10 +453,10 @@ fn step(probe: &mut Probe, ops: &[RawPcodeOp], ctx: &Ctx) -> Option<Flow> {
             num(0).zip(num(1)).map(|((a, la), (b, lb))| number((f(a, b), la || lb)))
         };
         let pointer = |i: usize| matches!(input(i), Some(Val::Slot(_) | Val::Resolver));
-        // A mask that clears at most the two low bits: an ISA mode bit or alignment.
+        // A mask that clears only bits the jump ignores anyway (`mode_bits`).
         let mode_mask = |i: usize| {
             let size = op.output.as_ref().map_or(8, |out| out.size);
-            matches!(input(i), Some(Val::Const(m)) if mask(!m, size) <= 3)
+            matches!(input(i), Some(Val::Const(m)) if mask(!m, size) & !mode_bits == 0)
         };
         let val = match op.opcode {
             "BRANCHIND" => {
@@ -459,7 +476,7 @@ fn step(probe: &mut Probe, ops: &[RawPcodeOp], ctx: &Ctx) -> Option<Flow> {
             "LOAD" => match num(1) {
                 // Only a whole pointer is the import's address.
                 Some((a, _)) if slots.contains(&a) => op.output.as_ref().filter(|out| out.size == word).map(|_| Val::Slot(a)),
-                Some((a, _)) if resolver == Some(a) => Some(Val::Resolver),
+                Some((a, _)) if resolver == Some(a) => op.output.as_ref().filter(|out| out.size == word).map(|_| Val::Resolver),
                 Some((a, _)) => op.output.as_ref().and_then(|out| memory(a, out.size)).map(Val::Loaded),
                 None => None,
             },
@@ -497,7 +514,10 @@ fn step(probe: &mut Probe, ops: &[RawPcodeOp], ctx: &Ctx) -> Option<Flow> {
         let val = val.or(known.then_some(Val::Derived));
         if let Some(out) = &op.output {
             // A one-byte register is a condition flag, which carries no argument.
-            *dirty |= val.is_none() && out.space == "register" && out.size > 1;
+            dirty.retain(|k| !overlaps(k, out));
+            if val.is_none() && out.space == "register" && out.size > 1 {
+                dirty.push(key(out));
+            }
             if out.space == "register" {
                 fresh.retain(|k| !overlaps(k, out));
                 fresh.push(key(out));
@@ -603,18 +623,18 @@ mod tests {
     fn run(insns: &[Vec<RawPcodeOp>], slots: &[u64], memory: &dyn Fn(u64, u32) -> Option<u64>) -> (Option<Flow>, bool) {
         let slots: HashSet<u64> = slots.iter().copied().collect();
         let mut probe = Probe::default();
-        let ctx = Ctx { slots: &slots, resolver: Some(0x9000), word: 4, memory };
+        let ctx = Ctx { slots: &slots, resolver: Some(0x9000), word: 4, mode_bits: 1, memory };
         for insn in insns {
             match step(&mut probe, insn, &ctx) {
                 Some(Flow::Next) => continue,
                 Some(Flow::Slot(slot)) => {
-                    let dirty = probe.dirty || passes_arguments(&probe, slot);
+                    let dirty = !probe.dirty.is_empty() || passes_arguments(&probe, slot);
                     return (Some(Flow::Slot(slot)), dirty);
                 }
-                other => return (other, probe.dirty),
+                other => return (other, !probe.dirty.is_empty()),
             }
         }
-        (Some(Flow::Next), probe.dirty)
+        (Some(Flow::Next), !probe.dirty.is_empty())
     }
 
     fn no_memory(_: u64, _: u32) -> Option<u64> {
@@ -738,6 +758,12 @@ mod tests {
             op("CALLIND", None, vec![reg(0x64)]),
         ]];
         assert_eq!(run(&lazy, &[], &no_memory), (Some(Flow::Lazy), true));
+        // Half of the resolver pointer (`lhu t9, ...`) is not the resolver.
+        let partial = vec![vec![
+            op("LOAD", Some(vn("register", 0x64, 2)), vec![vn("const", 3, 8), c(0x9000)]),
+            op("CALLIND", None, vec![vn("register", 0x64, 2)]),
+        ]];
+        assert_eq!(run(&partial, &[], &no_memory).0, None);
         let call = vec![vec![
             op("LOAD", Some(reg(0x64)), vec![vn("const", 3, 8), c(0x100)]),
             op("CALLIND", None, vec![reg(0x64)]),

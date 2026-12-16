@@ -460,4 +460,23 @@ fn sectioned_images_and_wrappers_keep_their_kinds() {
             assert_eq!(row["kind"], "normal", "{row}");
         }
     }
+    // `mov al, 1` (a variadic call's vector count) and `and rax, -3` before the
+    // jump make a wrapper too; a bare `jmp [ext@GOT]` at h is a stub whose slot
+    // row is named by its relocation, not by h.
+    let cases: [(usize, &[u8], &str); 3] = [
+        (0x1134, &[0xb0, 0x01, 0x90], "normal"),
+        (0x1130, &[0x48, 0x8b, 0x05, 0x81, 0x2e, 0x00, 0x00, 0x48, 0x83, 0xe0, 0xfd, 0xff, 0xe0], "normal"),
+        (0x1130, &[0xff, 0x25, 0x82, 0x2e, 0x00, 0x00], "thunk"),
+    ];
+    for (index, (at, patch, kind)) in cases.into_iter().enumerate() {
+        let copy = sectionless_patched("gottailcall_x86_64.so", &format!("case{index}"), &[(at, patch)]);
+        let rows = graph_rows(copy.to_str().unwrap());
+        let _ = std::fs::remove_file(&copy);
+        assert_eq!(rows[&0x1130]["kind"], kind, "case {index}: {}", rows[&0x1130]);
+        if kind == "thunk" {
+            assert_eq!(rows[&0x1130]["forwardsTo"].as_u64(), Some(0x3fb8));
+            assert_eq!(rows[&0x3fb8]["name"], "ext");
+            assert_eq!(rows[&0x3fb8]["kind"], "import");
+        }
+    }
 }

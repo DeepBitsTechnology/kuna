@@ -275,10 +275,7 @@ fn export(args: &Args, label: &str) -> Result<String, String> {
         let Some(space) = entries[index].addr.get_space() else { continue };
         if known_entries.insert(slot) {
             let source = entries[index].clone();
-            // The relocation names the import even when the stub has no name.
-            let name = classifier.import_slot_name(slot).map_or(source.name.clone(), str::to_string);
             entries.push(FunctionEntry {
-                name,
                 addr: kuna_base::address::Address::new(std::rc::Rc::clone(space), slot),
                 size: 0,
                 object_location: None,
@@ -288,6 +285,12 @@ fn export(args: &Args, label: &str) -> Result<String, String> {
     }
     entries.sort_by_key(|entry| entry.addr.get_offset());
     let stubs = Stubs { import_rows: stub_slots.values().copied().collect(), slots: stub_slots };
+    // A slot row is named by its relocation, whichever stub materialized it.
+    for entry in entries.iter_mut().filter(|e| stubs.import_rows.contains(&e.addr.get_offset())) {
+        if let Some(name) = classifier.import_slot_name(entry.addr.get_offset()) {
+            entry.name = name.to_string();
+        }
+    }
     let known: BTreeSet<u64> = entries.iter().map(|e| e.addr.get_offset()).collect();
 
     // Metadata resolves ELFv1 descriptors and Mach-O entry offsets; the inventory
