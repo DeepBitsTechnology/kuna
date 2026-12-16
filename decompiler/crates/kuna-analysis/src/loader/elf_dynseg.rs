@@ -293,8 +293,17 @@ pub(crate) fn isa_entries(file: &object::File) -> Vec<(u64, Option<u64>, bool)> 
         // The PLT entries the segment scan decoded state their mode (bit 0), so an
         // unsized Thumb paint before an A32 PLT (an odd entry point) stops there.
         if arm {
+            let img = Image::parse(bytes);
             for stub in super::elf_plt::resolve_plt_imports(file, bytes) {
                 modes.entry(stub.addr & !1).or_insert((None, stub.addr & 1 != 0));
+                // A lazy slot starts out holding the PLT resolver (PLT0), A32 too.
+                let resolver = stub.slot.zip(img.as_ref()).and_then(|(slot, img)| img.wordat(img.off_of(slot)?));
+                let in_code = |vma: u64| exec_segments(bytes).iter().any(|&(base, data)| {
+                    vma.checked_sub(base).is_some_and(|d| d < data.len() as u64)
+                });
+                if let Some(resolver) = resolver.filter(|&v| v != 0 && in_code(v)) {
+                    modes.entry(resolver & !1).or_insert((None, resolver & 1 != 0));
+                }
             }
         }
     }
