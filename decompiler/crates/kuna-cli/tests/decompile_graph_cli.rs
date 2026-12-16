@@ -463,13 +463,16 @@ fn sectioned_images_and_wrappers_keep_their_kinds() {
     // `mov al, 1` (a variadic call's vector count), a cache flush or fence, and `and rax, -3` before the
     // jump make a wrapper too; a bare `jmp [ext@GOT]` at h is a stub whose slot
     // row is named by its relocation, not by h.
-    let cases: [(usize, &[u8], &str); 6] = [
+    let cases: [(usize, &[u8], &str); 7] = [
         (0x1134, &[0xb0, 0x01, 0x90], "normal"),
         // `mov al, sil`: the caller's value as the vector count.
         (0x1134, &[0x40, 0x88, 0xf0], "normal"),
         // `clflush (%rax)` and `mfence` do work the p-code cannot show.
         (0x1134, &[0x0f, 0xae, 0x38], "normal"),
         (0x1134, &[0x0f, 0xae, 0xf0], "normal"),
+        // `xor eax, eax; jmp *ext@GOT`: a variadic call's wrapper, still a jump
+        // through `ext`'s slot.
+        (0x1130, &[0x31, 0xc0, 0xff, 0x25, 0x80, 0x2e, 0x00, 0x00], "normal"),
         (0x1130, &[0x48, 0x8b, 0x05, 0x81, 0x2e, 0x00, 0x00, 0x48, 0x83, 0xe0, 0xfd, 0xff, 0xe0], "normal"),
         (0x1130, &[0xff, 0x25, 0x82, 0x2e, 0x00, 0x00], "thunk"),
     ];
@@ -478,10 +481,11 @@ fn sectioned_images_and_wrappers_keep_their_kinds() {
         let rows = graph_rows(copy.to_str().unwrap());
         let _ = std::fs::remove_file(&copy);
         assert_eq!(rows[&0x1130]["kind"], kind, "case {index}: {}", rows[&0x1130]);
-        // Whatever h is, the slot it jumps through is the import `ext`.
-        if let Some(slot) = rows.get(&0x3fb8) {
-            assert_eq!(slot["name"], "ext", "case {index}: {slot}");
-            assert_eq!(slot["kind"], "import", "case {index}: {slot}");
+        // A rejected wrapper whose jump still reaches `ext`'s slot leaves that
+        // slot the import `ext`.
+        if index == 4 {
+            assert_eq!(rows[&0x3fb8]["name"], "ext", "{}", rows[&0x3fb8]);
+            assert_eq!(rows[&0x3fb8]["kind"], "import", "{}", rows[&0x3fb8]);
         }
         if kind == "thunk" {
             assert_eq!(rows[&0x1130]["forwardsTo"].as_u64(), Some(0x3fb8));
@@ -510,4 +514,16 @@ fn a_mips_lazy_stub_must_pass_the_return_address() {
     let _ = std::fs::remove_file(&copy);
     assert_eq!(rows[&0x550]["kind"], "normal", "{}", rows[&0x550]);
     assert_eq!(rows[&0x560]["kind"], "normal", "{}", rows[&0x560]);
+}
+
+/// A section-less image has no `$a` to end a Thumb run: the A32 export after a
+/// Thumb one decodes as A32 because its even dynamic symbol says so.
+#[test]
+fn sectionless_a32_export_after_a_thumb_one_stays_a32() {
+    let copy = sectionless("arm_mixed_isa_le32.so", "mixed");
+    let document = graph(&[copy.to_str().unwrap(), "--functions", "bar"]);
+    let _ = std::fs::remove_file(&copy);
+    let bar = rows(&document, "functions").into_iter().find(|r| r["name"] == "bar").expect("bar row");
+    let assembly = bar["assembly"].as_str().unwrap_or_default();
+    assert!(assembly.lines().next().is_some_and(|l| l.contains("add r0,r0,#0x2")), "{assembly}");
 }

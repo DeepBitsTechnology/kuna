@@ -150,9 +150,10 @@ pub(crate) fn scan_arm_markers(file: &object::File) -> AnalysisOutput {
             out.context_paints.push(ContextPaint { addr: even, end: None, var: TMODE, value: 1 });
         }
     }
-    // (3) The same convention on the `PT_DYNAMIC` symbols of an image without sections.
-    for addr in super::elf_dynseg::alternate_isa_entries(file) {
-        out.context_paints.push(ContextPaint { addr, end: None, var: TMODE, value: 1 });
+    // (3) The same convention on the `PT_DYNAMIC` symbols of an image without
+    // sections, which has no `$a` to end a Thumb run: an even symbol paints A32.
+    for (addr, thumb) in super::elf_dynseg::isa_entries(file) {
+        out.context_paints.push(ContextPaint { addr, end: None, var: TMODE, value: u32::from(thumb) });
     }
 
     out

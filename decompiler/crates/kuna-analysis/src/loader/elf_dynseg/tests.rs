@@ -319,10 +319,7 @@ fn sectionless_exports_come_from_the_hash_bounded_symbol_table() {
     names.sort();
     assert_eq!(names, vec![(0x1230, "clear_obj".into()), (0x124a, "dup_obj".into())]);
     assert!(found.exports.contains(&0x1230) && found.exports.contains(&0x124a));
-    let mut thumb = found.alternate_isa.clone();
-    thumb.sort();
-    assert_eq!(thumb, vec![0x1230, 0x124a]);
-    assert_eq!(alternate_isa_entries(&file), thumb);
+    assert_eq!(isa_entries(&file), vec![(0x1230, true), (0x124a, true)]);
 }
 
 /// An undefined function symbol with a value names its stub: here the MIPS

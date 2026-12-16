@@ -266,14 +266,24 @@ pub fn elf_bytes<'a>(file: &object::File<'a>) -> Option<&'a [u8]> {
     }
 }
 
-/// The even entries an image without section headers states are Thumb (ARM) or
-/// MIPS16/microMIPS code, from its `PT_DYNAMIC` symbols. Empty when the image has
-/// a section table, whose symbols say this instead.
-pub(crate) fn alternate_isa_entries(file: &object::File) -> Vec<u64> {
-    match elf_bytes(file) {
-        Some(bytes) if file.sections().next().is_none() => bindings(file, bytes).alternate_isa,
-        _ => Vec::new(),
+/// The ARM/MIPS entries an image without section headers names in its
+/// `PT_DYNAMIC` symbols, each with whether it is Thumb/MIPS16/microMIPS code (an
+/// odd value, as for section symbols, beats an even one at the same entry).
+/// Empty when the image has a section table, whose symbols say this instead, or
+/// no alternate-ISA entry at all.
+pub(crate) fn isa_entries(file: &object::File) -> Vec<(u64, bool)> {
+    let mut modes = std::collections::BTreeMap::new();
+    if let Some(bytes) = elf_bytes(file).filter(|_| file.sections().next().is_none()) {
+        for (addr, alternate) in bindings(file, bytes).isa {
+            *modes.entry(addr).or_insert(alternate) |= alternate;
+        }
     }
+    // A base-ISA entry only needs saying after an alternate-ISA one; an image
+    // with none keeps the default and paints nothing.
+    if !modes.values().any(|&alternate| alternate) {
+        return Vec::new();
+    }
+    modes.into_iter().collect()
 }
 
 /// The import linkage a stub can be recognized by, read from `PT_DYNAMIC` alone.
