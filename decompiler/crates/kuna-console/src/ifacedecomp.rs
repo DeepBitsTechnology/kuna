@@ -2682,6 +2682,11 @@ decomp_command!(
             "mnemonics" => true,
             other => return Err(IfaceError::execution(format!("print raw: unknown argument {other}"))),
         };
+        s.skip_ws();
+        let extra = s.read_token();
+        if !extra.is_empty() {
+            return Err(IfaceError::execution(format!("print raw: unexpected argument {extra}")));
+        }
         // C++: dcp->fd->printRaw(*status->fileoptr).  Render the SSA listing
         // against the real Architecture (register-name resolution + default
         // size) and write it to the bulk stream, mirroring `print C`.
