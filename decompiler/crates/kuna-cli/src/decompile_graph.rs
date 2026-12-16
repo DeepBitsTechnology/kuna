@@ -284,7 +284,15 @@ fn export(args: &Args, label: &str) -> Result<String, String> {
         }
     }
     entries.sort_by_key(|entry| entry.addr.get_offset());
-    let stubs = Stubs { import_rows: stub_slots.values().copied().collect(), slots: stub_slots };
+    // Every materialized row at an import slot is that import, whichever veneer
+    // reached it (a rejected wrapper's `jmp [slot]` too).
+    let import_rows = stub_slots
+        .values()
+        .copied()
+        .chain(graph.forwarding_veneers().into_iter().map(|(_, slot)| slot).filter(|&slot| classifier.is_import_slot(slot)))
+        .filter(|slot| !executable.contains(slot))
+        .collect();
+    let stubs = Stubs { import_rows, slots: stub_slots };
     // A slot row is named by its relocation, whichever stub materialized it.
     for entry in entries.iter_mut().filter(|e| stubs.import_rows.contains(&e.addr.get_offset())) {
         if let Some(name) = classifier.import_slot_name(entry.addr.get_offset()) {

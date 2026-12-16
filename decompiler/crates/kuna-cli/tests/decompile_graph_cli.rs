@@ -478,6 +478,11 @@ fn sectioned_images_and_wrappers_keep_their_kinds() {
         let rows = graph_rows(copy.to_str().unwrap());
         let _ = std::fs::remove_file(&copy);
         assert_eq!(rows[&0x1130]["kind"], kind, "case {index}: {}", rows[&0x1130]);
+        // Whatever h is, the slot it jumps through is the import `ext`.
+        if let Some(slot) = rows.get(&0x3fb8) {
+            assert_eq!(slot["name"], "ext", "case {index}: {slot}");
+            assert_eq!(slot["kind"], "import", "case {index}: {slot}");
+        }
         if kind == "thunk" {
             assert_eq!(rows[&0x1130]["forwardsTo"].as_u64(), Some(0x3fb8));
             assert_eq!(rows[&0x3fb8]["name"], "ext");
