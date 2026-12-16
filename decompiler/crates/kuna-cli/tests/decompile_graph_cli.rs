@@ -560,3 +560,18 @@ fn sectionless_plt_after_a_thumb_export_stays_a32() {
     assert_eq!(stub["forwardsTo"].as_u64(), Some(0x200c), "{stub}");
     assert_eq!(rows[&0x200c]["name"], "ext");
 }
+
+/// An odd ELF entry point is Thumb for the walk, but its mode does not run on
+/// into the A32 PLT entry after it.
+#[test]
+fn sectionless_plt_after_a_thumb_entry_point_stays_a32() {
+    let copy = sectionless("arm_thumb_entry_then_plt_le32.so", "thumb-entry");
+    let document = graph(&[copy.to_str().unwrap(), "--addr", "0x138"]);
+    let _ = std::fs::remove_file(&copy);
+    let rows: std::collections::BTreeMap<u64, Value> =
+        rows(&document, "functions").into_iter().map(|r| (r["address"].as_u64().unwrap(), r)).collect();
+    let entry = rows[&0x138]["assembly"].as_str().unwrap_or_default();
+    assert!(entry.lines().next().is_some_and(|l| l.contains("adds r0,#0x1")), "{entry}");
+    assert_eq!(rows[&0x150]["kind"], "thunk", "{}", rows[&0x150]);
+    assert_eq!(rows[&0x150]["forwardsTo"].as_u64(), Some(0x200c));
+}
