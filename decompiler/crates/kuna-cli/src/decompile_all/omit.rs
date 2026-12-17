@@ -25,6 +25,9 @@ pub(crate) struct Omit {
     /// `--tokens`: add `tokens` and `tokens_error` to every record. Not an
     /// omission, so it never reaches the `omitted` marker.
     pub(crate) tokens: bool,
+    /// `--raw-mnemonics` (decompile-all): add `raw_mnemonics`, the function's
+    /// IR as `kuna decompile --raw-mnemonics` prints it, to every record.
+    pub(crate) raw_mnemonics: bool,
 }
 
 impl Omit {
@@ -55,7 +58,7 @@ impl Omit {
     }
 
     pub(crate) fn is_empty(self) -> bool {
-        Self { tokens: false, ..self } == Self::default()
+        Self { tokens: false, raw_mnemonics: false, ..self } == Self::default()
     }
 
     /// The record keys this selection withholds, in record order.
@@ -110,6 +113,8 @@ mod tests {
     fn nothing_omitted_means_no_marker() {
         assert!(Omit::default().json().is_none());
         assert!(Omit { tokens: true, ..Omit::default() }.json().is_none());
+        let raw = Omit { raw_mnemonics: true, ..Omit::default() };
+        assert!(raw.json().is_none() && raw.is_empty(), "--raw-mnemonics adds a key, it omits none");
         let mut omit = Omit::default();
         omit.add("line_mappings").unwrap();
         assert_eq!(omit.withheld(), ["line_mappings"]);

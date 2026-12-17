@@ -2787,6 +2787,15 @@ storage comment (`int v2; // eax | r12d`) and the notes structuring leaves
 defines. Over 7,495 decbench O2 functions the C shrinks by 9.7% (`comments`)
 and 10.0% (`on`) in cl100k tokens (`kuna catalog --option compactc`).
 
+**`--raw-mnemonics`** (`decompile-all --json`, native engine) adds
+`raw_mnemonics` to every record: the function's IR as `kuna decompile
+--raw-mnemonics` prints it after the C (blocks, ops, each operator spelled as
+its p-code mnemonic), or `null` for a record with no decompiled function. With
+`--tokens` it lets one whole-binary run stand in for the per-function `decompile
+--json --tokens` and `decompile --raw-mnemonics` pair. A batch's listing is the
+batch's: a callee prototype recovered earlier in the run can give a call an
+output it has not in a single-function run.
+
 **`--tokens`** (`decompile-all --json` and `decompile --json`, native engine)
 adds two keys to every record, for a front-end that highlights, links or edits
 the C without parsing it. `tokens` is the record's `code` as a list of

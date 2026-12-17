@@ -893,6 +893,7 @@ fn put_detail(out: &mut Vec<u8>, detail: Option<&kuna_console::inspect::FuncDeta
     for g in &detail.token_globals {
         put_opt_u64(out, g.map(|g| g as u64));
     }
+    put_opt_str(out, detail.raw_mnemonics.as_deref());
 }
 
 fn read_opt_u64(r: &mut Reader<'_>) -> Option<Option<u64>> {
@@ -938,5 +939,6 @@ fn read_detail(r: &mut Reader<'_>) -> Option<Option<Box<kuna_console::inspect::F
     for _ in 0..n {
         token_globals.push(read_opt_u64(r)?.map(usize::try_from).transpose().ok()?);
     }
-    Some(Some(Box::new(FuncDetail { tokens, tokens_error, globals, token_globals })))
+    let raw_mnemonics = r.opt_string()?;
+    Some(Some(Box::new(FuncDetail { tokens, tokens_error, globals, token_globals, raw_mnemonics })))
 }

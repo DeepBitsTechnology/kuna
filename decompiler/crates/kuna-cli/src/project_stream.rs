@@ -1035,6 +1035,7 @@ fn export(
         // every function of the export.
         single_target: false,
         want_tokens: false,
+        want_raw: false,
         want_pointer_arguments: false,
     };
 

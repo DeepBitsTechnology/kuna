@@ -30,6 +30,10 @@ pub struct FuncDetail {
     pub globals: Vec<GlobalRef>,
     /// Per token, the index in `globals` of the global it names.
     pub token_globals: Vec<Option<usize>>,
+    /// (`--raw-mnemonics`) The function's IR in printRaw form with p-code
+    /// mnemonics for operators -- `kuna decompile --raw-mnemonics` -- captured
+    /// only when the caller asked for it. Independent of the token map.
+    pub raw_mnemonics: Option<String>,
 }
 
 /// A global data symbol the code names: its name, address, size and type.
@@ -62,7 +66,7 @@ impl FuncDetail {
             t.callee = t.callee.map(|a| prog.output_code_offset(a));
         }
         let (globals, token_globals) = global_refs(prog, fd, &tokens);
-        FuncDetail { tokens, tokens_error: None, globals, token_globals }
+        FuncDetail { tokens, tokens_error: None, globals, token_globals, raw_mnemonics: None }
     }
 
     /// Follow the `(T)` casts written into `before` at the byte offsets
@@ -112,7 +116,7 @@ impl FuncDetail {
         }
         (self.tokens, self.token_globals) = tokens.into_iter().unzip();
         if let Err(error) = kuna_srcmap::verify(&self.tokens, after) {
-            *self = FuncDetail { tokens_error: Some(format!("after the pointer-argument casts: {error}")), ..FuncDetail::default() };
+            *self = FuncDetail { tokens_error: Some(format!("after the pointer-argument casts: {error}")), raw_mnemonics: self.raw_mnemonics.take(), ..FuncDetail::default() };
         }
     }
 
@@ -134,7 +138,7 @@ impl FuncDetail {
             return;
         }
         if let Err(error) = self.try_follow_renames(before, edits, after, respell) {
-            *self = FuncDetail { tokens_error: Some(format!("after the structure renaming: {error}")), ..FuncDetail::default() };
+            *self = FuncDetail { tokens_error: Some(format!("after the structure renaming: {error}")), raw_mnemonics: self.raw_mnemonics.take(), ..FuncDetail::default() };
         }
     }
 

@@ -29,6 +29,7 @@ pub(super) fn decompile_entries_callee_first(
         park_recovered_proto: false,
         single_target: targets.len() == 1,
         want_tokens: args.omit.tokens,
+        want_raw: args.omit.raw_mnemonics,
         want_pointer_arguments: true,
     };
     decompile_callee_first(prog, args, targets, explicit, base, &mut |_| {})

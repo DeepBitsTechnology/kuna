@@ -194,6 +194,8 @@ pub(crate) struct PoolConfig<'a> {
     pub(crate) want_provenance: bool,
     /// Ask each worker for each record's token map (`--tokens`).
     pub(crate) want_tokens: bool,
+    /// Ask each worker for each record's printRaw listing (`--raw-mnemonics`).
+    pub(crate) want_raw: bool,
     /// Ask each worker for its rendered user-defined type definitions — the
     /// `decompile-project` `.h` block, which is a whole-program artifact built
     /// after the loop from types the loop itself interns.
@@ -1123,6 +1125,9 @@ impl Worker {
         }
         if cfg.want_tokens {
             cmd.arg("--jobs-tokens");
+        }
+        if cfg.want_raw {
+            cmd.arg("--jobs-raw");
         }
         if cfg.want_types {
             cmd.arg("--jobs-types");
@@ -2279,6 +2284,8 @@ mod tests {
                     type_name: "int".into(),
                 }],
                 token_globals: vec![Some(0)],
+                // (`--raw-mnemonics`) A listing, so the codec's raw field is exercised.
+                raw_mnemonics: Some("0x00401000:1:\tr0 = INT_SLESS r1 r2\n".into()),
             })),
         }
     }
@@ -2291,6 +2298,7 @@ mod tests {
                     && a.tokens_error == b.tokens_error
                     && a.globals == b.globals
                     && a.token_globals == b.token_globals
+                    && a.raw_mnemonics == b.raw_mnemonics
             }
             _ => false,
         }
@@ -3099,6 +3107,7 @@ mod tests {
             want_proto: false,
             want_provenance: false,
             want_tokens: false,
+            want_raw: false,
             want_types: false,
             want_callee_hints: false,
             want_pointer_arguments: false,

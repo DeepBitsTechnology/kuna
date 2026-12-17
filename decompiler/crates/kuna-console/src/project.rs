@@ -279,6 +279,8 @@ pub struct DecompileOptions {
     /// Capture the token source map ([`FuncResult::detail`]); implies the
     /// provenance render.
     pub want_tokens: bool,
+    /// Capture [`crate::inspect::FuncDetail::raw_mnemonics`] (`--raw-mnemonics`).
+    pub want_raw: bool,
     /// Record [`FuncResult::pointerargs`] for a buffered driver. A batch that
     /// returns its results ([`decompile_targets_with`]) reconciles them itself;
     /// a pulled caller owns that step.
@@ -312,6 +314,7 @@ pub fn decompile_targets(
         park_recovered_proto: false,
         single_target: targets.len() == 1,
         want_tokens: false,
+        want_raw: false,
         want_pointer_arguments: false,
     };
     decompile_batch(prog, targets, &opts, &mut |_| {})
@@ -365,6 +368,7 @@ pub fn export_options(single_target: bool) -> DecompileOptions {
         park_recovered_proto: false,
         single_target,
         want_tokens: false,
+        want_raw: false,
         want_pointer_arguments: true,
     }
 }
@@ -655,6 +659,7 @@ pub fn decompile_pulled(
         header_carries_types,
         single_target,
         want_tokens,
+        want_raw,
         want_pointer_arguments,
         ..
     } = *opts;
@@ -1081,11 +1086,16 @@ pub fn decompile_pulled(
                         }
                     }
                     let var_refs = provenance.apply_to_variables_with_refs(prog.arch(), &fd, &mut variables);
-                    let detail = want_tokens.then(|| {
+                    let mut detail = want_tokens.then(|| {
                         Box::new(crate::inspect::FuncDetail::resolve(
                             prog, &fd, &var_refs, &raw_tokens, &untrimmed, &code, &variables,
                         ))
                     });
+                    // After the C render, as the console's `print C` / `print raw`.
+                    if want_raw {
+                        let raw = kuna_decomp::funcdata_printraw::print_raw_mnemonics(prog.arch(), &fd).ok();
+                        detail.get_or_insert_with(Box::default).raw_mnemonics = raw;
+                    }
                     for variable in &mut variables {
                         for address in &mut variable.addresses {
                             *address = prog.output_code_offset(*address);
