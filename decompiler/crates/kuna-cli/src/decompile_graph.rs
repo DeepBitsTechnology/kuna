@@ -373,6 +373,7 @@ struct Stubs {
 /// *attempt*, not the outcome: a function whose C failed still has bytes, and
 /// the listing is what is left to look at — an entry whose extent could not be
 /// measured lists its first instruction rather than nothing.
+#[allow(clippy::too_many_arguments)]
 fn function_json(
     prog: &ConsoleProgram,
     classifier: &Classifier,
